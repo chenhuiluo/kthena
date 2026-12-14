@@ -42,17 +42,18 @@ const validatingWebhookConfigurationName = "kthena-router-validating-webhook"
 // =============================================================================
 //
 // 【启动流程】
-//   main() 解析 CLI 参数 →
-//     1. 可选: 启动 webhook server (go runWebhook) 用于校验 ModelRoute CRD
-//     2. 启动核心 HTTP server: app.NewServer(...).Run(ctx)
-//        → app/router.go: NewServer() 创建 Server 结构体
-//        → Server.Run(ctx):
-//            a. 创建 DataStore (pkg/kthena-router/datastore) — 所有路由表/后端/Pod 的内存存储
-//            b. 创建 5 个 K8s Controller (pkg/kthena-router/controller) — watch CRD 变化并同步到 DataStore
-//            c. 创建 Scheduler (pkg/kthena-router/scheduler) — Filter→Score→TopN 调度管线
-//            d. 创建 Gin HTTP Server (pkg/kthena-router/router) — 注册中间件和路由
-//            e. 启动 informer 同步, 等待缓存就绪
-//            f. 启动 HTTP 监听 + 优雅关机 goroutine
+//
+//	main() 解析 CLI 参数 →
+//	  1. 可选: 启动 webhook server (go runWebhook) 用于校验 ModelRoute CRD
+//	  2. 启动核心 HTTP server: app.NewServer(...).Run(ctx)
+//	     → app/router.go: NewServer() 创建 Server 结构体
+//	     → Server.Run(ctx):
+//	         a. 创建 DataStore (pkg/kthena-router/datastore) — 所有路由表/后端/Pod 的内存存储
+//	         b. 创建 5 个 K8s Controller (pkg/kthena-router/controller) — watch CRD 变化并同步到 DataStore
+//	         c. 创建 Scheduler (pkg/kthena-router/scheduler) — Filter→Score→TopN 调度管线
+//	         d. 创建 Gin HTTP Server (pkg/kthena-router/router) — 注册中间件和路由
+//	         e. 启动 informer 同步, 等待缓存就绪
+//	         f. 启动 HTTP 监听 + 优雅关机 goroutine
 //
 // 【两种运行模式】
 //   - Default Server (--enable-gateway-api=false): 监听单端口, 处理 /v1/ 推理请求
@@ -60,10 +61,12 @@ const validatingWebhookConfigurationName = "kthena-router-validating-webhook"
 //     动态创建多端口/多主机监听器
 //
 // 【关键 CLI 参数】
-//   --router-port          监听端口 (默认 8080)
-//   --enable-webhook       启用 ModelRoute 校验 webhook (默认 true)
-//   --enable-gateway-api   启用 Gateway API 模式 (默认 false)
-//   --debug-port           调试端口, 暴露 /debug/cache 等端点 (默认 0=禁用)
+//
+//	--router-port          监听端口 (默认 8080)
+//	--enable-webhook       启用 ModelRoute 校验 webhook (默认 true)
+//	--enable-gateway-api   启用 Gateway API 模式 (默认 false)
+//	--debug-port           调试端口, 暴露 /debug/cache 等端点 (默认 0=禁用)
+//
 // =============================================================================
 func main() {
 	var (
@@ -83,6 +86,10 @@ func main() {
 		exposeMetricsOnRouterPort          bool
 		kubeAPIQPS                         float32
 		kubeAPIBurst                       int
+		configSource                       string
+		configDir                          string
+		configSyncPeriod                   time.Duration
+		routerConfigFile                   string
 	)
 
 	klog.InitFlags(nil)
@@ -110,11 +117,31 @@ func main() {
 	pflag.BoolVar(&exposeMetricsOnRouterPort, "expose-metrics-on-router-port", false, "Also expose /metrics on the inference listener for compatibility (not recommended for public listeners)")
 	pflag.Float32Var(&kubeAPIQPS, "kube-api-qps", 0, "QPS to use while talking with kubernetes apiserver. If 0, use default value.")
 	pflag.IntVar(&kubeAPIBurst, "kube-api-burst", 0, "Burst to use while talking with kubernetes apiserver. If 0, use default value.")
+	pflag.StringVar(&configSource, "config-source", app.ConfigSourceKubernetes, "Where ModelRoute, ModelServer and ExternalModelProvider objects are read from. One of \"kubernetes\" or \"file\".")
+	pflag.StringVar(&configDir, "config-dir", "/etc/kthena/resources", "Directory holding the resource manifests when --config-source=file.")
+	pflag.DurationVar(&configSyncPeriod, "config-sync-period", 10*time.Second, "How often the resource directory is re-read when --config-source=file.")
+	pflag.StringVar(&routerConfigFile, "router-config", app.DefaultRouterConfigFile, "Path to the router scheduler and authentication configuration file.")
 	defer klog.Flush()
 	pflag.Parse()
 
 	if (tlsCert != "" && tlsKey == "") || (tlsCert == "" && tlsKey != "") {
 		klog.Fatal("tls-cert and tls-key must be specified together")
+	}
+
+	switch configSource {
+	case app.ConfigSourceKubernetes:
+	case app.ConfigSourceFile:
+		// Without an API server the router can neither serve admission requests
+		// nor reconcile Gateway API objects.
+		if enableGatewayAPI {
+			klog.Fatal("--enable-gateway-api is not supported with --config-source=file")
+		}
+		if enableWebhook {
+			klog.Info("Webhook server is disabled because --config-source=file")
+			enableWebhook = false
+		}
+	default:
+		klog.Fatalf("invalid --config-source: %q, must be %q or %q", configSource, app.ConfigSourceKubernetes, app.ConfigSourceFile)
 	}
 
 	if enableGatewayAPIInferenceExtension && !enableGatewayAPI {
@@ -153,7 +180,12 @@ func main() {
 		klog.Info("Webhook server is disabled")
 	}
 
-	app.NewServer(routerPort, tlsCert != "" && tlsKey != "", tlsCert, tlsKey, enableGatewayAPI, enableGatewayAPIInferenceExtension, debugPort, metricsPort, exposeMetricsOnRouterPort, kubeAPIQPS, kubeAPIBurst).Run(ctx)
+	server := app.NewServer(routerPort, tlsCert != "" && tlsKey != "", tlsCert, tlsKey, enableGatewayAPI, enableGatewayAPIInferenceExtension, debugPort, metricsPort, exposeMetricsOnRouterPort, kubeAPIQPS, kubeAPIBurst)
+	server.ConfigSource = configSource
+	server.ConfigDir = configDir
+	server.ConfigSyncPeriod = configSyncPeriod
+	server.RouterConfigFile = routerConfigFile
+	server.Run(ctx)
 }
 
 // ensureWebhookCertificate generates a certificate secret if needed and returns the CA bundle.

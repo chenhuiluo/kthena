@@ -16,6 +16,9 @@ workload:
     # -- Reconcile interval in seconds for the autoscaler. Smaller values react
     # faster to traffic spikes but increase API server load. 0 uses the binary default (15).
     autoscalingSyncPeriodSeconds: 0
+    # -- host:port of the ModelExpress server injected as MX_SERVER_ADDRESS into
+    # engine containers of ModelServings using spec.bootstrapAccelerateStrategy. Empty leaves it unset.
+    modelExpressServerAddress: ""
     downloaderImage:
       # -- Image repository for the Downloader.
       repository: ghcr.io/volcano-sh/downloader
@@ -34,6 +37,17 @@ workload:
         certSecretName: kthena-controller-manager-webhook-certs
         # -- Service name for the webhook.
         serviceName: kthena-controller-manager-webhook
+    # -- Tolerations for Controller Manager pods.
+    tolerations: []
+    evictionWebhook:
+      # -- Enable pods/eviction protection webhook for ModelServing.
+      enabled: false
+      # -- Failure policy for the pods/eviction webhook.
+      failurePolicy: Fail
+      # -- Timeout for the pods/eviction webhook.
+      timeoutSeconds: 5
+      # -- ConfigMap-backed disruption tracker TTL in seconds.
+      trackerTTLSeconds: 60
 
 networking:
   # -- Enable the networking subchart.
@@ -43,6 +57,8 @@ networking:
     enabled: true
     # -- Number of Kthena Router instances to run.
     replicas: 1
+    # -- Deployment update strategy for the router pods; empty keeps the Kubernetes default (RollingUpdate).
+    strategy: {}
     # -- Container port for Kthena Router.
     port: 8080
     metrics:
@@ -69,6 +85,14 @@ networking:
       format: "text"
       # -- Access-log destination: `stdout`, `stderr`, or a file path.
       output: "stdout"
+      # -- Record the upstream-reported input and cached-input token counts as `upstream_input_tokens` and `cached_input_tokens`.
+      includeUpstreamUsage: false
+      # -- Map access-log field names to top-level JWT claim names, for example `user_id: sub`. Logged only for requests with a validated JWT.
+      claimFields: {}
+      # Example mappings for common issuers; check the claims your tokens carry:
+      #   Keycloak:           user_id: sub, client_id: azp, tenant: <custom realm claim>
+      #   Microsoft Entra ID: user_id: oid, tenant: tid
+      #   Auth0:              user_id: sub, tenant: https://example.com/tenant
     tls:
       # -- Enable TLS for Kthena Router server.
       enabled: false
@@ -132,11 +156,65 @@ networking:
       # -- Enable Gateway API Inference Extension features.<br/>
       # Requires `gatewayAPI.enabled` to be true.
       inferenceExtension: false
+    # tokenizerService deploys the dedicated tokenizer service used by the
+    # kvcache-aware plugin to tokenize prompts without loading the inference engines.
+    tokenizerService:
+      # -- Enable the dedicated tokenizer service (vLLM renderers supervised by a Go control plane).
+      enabled: false
+      # -- Deployment mode: `sidecar` (runs in the router pod) or `standalone`
+      # (dedicated Deployment + Service).
+      mode: sidecar
+      # -- Port the tokenizer service listens on.
+      port: 8100
+      image:
+        # -- Image repository for the tokenizer service.
+        repository: ghcr.io/volcano-sh/kthena-tokenizer
+        # -- Image tag for the tokenizer service.
+        tag: latest
+        # -- Image pull policy for the tokenizer service.
+        pullPolicy: IfNotPresent
+      # -- Maps a served model name (`ModelServer.spec.model`) to its tokenizer
+      # source: a Hugging Face repository id or a mounted local path. Served
+      # names are engine-side aliases, so the source must be configured
+      # explicitly; unmapped models fall back to engine-side tokenization.
+      models: {}
+      # -- Maximum number of concurrently loaded model tokenizers.
+      maxTokenizers: 8
+      # -- Extra environment variables for the tokenizer container (e.g. HF_TOKEN).
+      extraEnv: []
+      # -- Resources for the tokenizer container.
+      resources:
+        limits:
+          cpu: "2"
+          memory: 4Gi
+        requests:
+          cpu: 500m
+          memory: 1Gi
+      # Standalone mode settings (ignored in sidecar mode).
+      standalone:
+        # -- Number of tokenizer service replicas in standalone mode.
+        replicas: 1
     # -- The router will drain all in-flight requests before forcefully closing connections.
     terminationGracePeriodSeconds: 330
     # -- Drain timeout for kthena-router graceful shutdown.
     # -- This should be less than terminationGracePeriodSeconds.
     drainTimeout: 5m
+    # batch configures the OpenAI-compatible batch API; files and batches work, but batches not yet in Gateway API mode, and listing and cancelling batches come next.
+    batch:
+      # -- Enable the batch API. It needs the Redis from the `redis-config` ConfigMap.
+      enabled: false
+      storage:
+        # -- Existing PersistentVolumeClaim shared by every router replica. Required when batch is enabled; ReadWriteMany when `replicas` is more than one. With one replica on a ReadWriteOnce claim, set `strategy.type` to `Recreate`, or a rollout can wait for the volume forever.
+        claimName: ""
+        # -- Path where the claim is mounted in the router container.
+        mountPath: /var/lib/kthena/batch
+        # -- fsGroup that lets the router user write to the volume; `0` leaves it unset.
+        fsGroup: 65532
+      limits:
+        # -- Largest file one upload may have, in bytes.
+        maxFileBytes: 209715200
+    # -- Tolerations for Kthena Router pods.
+    tolerations: []
 
 global:
   # -- Certificate Management Mode.<br/>

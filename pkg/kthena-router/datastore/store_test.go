@@ -18,6 +18,7 @@ package datastore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -32,10 +33,10 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
-	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -258,6 +259,22 @@ func TestGetPreviousHistogram(t *testing.T) {
 	}
 }
 
+func TestHistogramSeriesKeptBetweenScrapes(t *testing.T) {
+	sum := float64(4)
+	count := uint64(2)
+	histogram := &dto.Histogram{SampleSum: &sum, SampleCount: &count}
+	seriesKey := utils.TPOT + `{engine="0"}`
+	podinfo := &PodInfo{}
+
+	updateHistogramMetrics(podinfo, map[string]*dto.Histogram{utils.TPOT: histogram, seriesKey: histogram})
+	previous := getPreviousHistogram(podinfo)
+	assert.Equal(t, histogram, previous[utils.TPOT])
+	assert.Equal(t, histogram, previous[seriesKey])
+
+	updateHistogramMetrics(podinfo, map[string]*dto.Histogram{utils.TPOT: histogram})
+	assert.NotContains(t, getPreviousHistogram(podinfo), seriesKey)
+}
+
 func Test_updateGaugeMetricsInfo(t *testing.T) {
 	// Non-zero values are written; TPOT/TTFT zero values are skipped (guard preserved).
 	podinfo := &PodInfo{
@@ -430,7 +447,7 @@ func TestStoreAddOrUpdatePod(t *testing.T) {
 		podInfo := value.(*PodInfo)
 		for _, ms := range modelServers {
 			msName := utils.GetNamespaceName(ms)
-			assert.True(t, podInfo.modelServer.Contains(msName))
+			assert.True(t, podInfo.modelServer.Has(msName))
 		}
 		assert.Equal(t, podInfo.Pod.Name, pod.Name, "pod should be stored correctly")
 		assert.Equal(t, podInfo.modelServer.Len(), 2, "pod should reference both model servers")
@@ -444,8 +461,8 @@ func TestStoreAddOrUpdatePod(t *testing.T) {
 
 	if value, ok := s.pods.Load(podName); ok {
 		podInfo := value.(*PodInfo)
-		assert.True(t, podInfo.modelServer.Contains(utils.GetNamespaceName(ms1)))
-		assert.False(t, podInfo.modelServer.Contains(utils.GetNamespaceName(ms2)))
+		assert.True(t, podInfo.modelServer.Has(utils.GetNamespaceName(ms1)))
+		assert.False(t, podInfo.modelServer.Has(utils.GetNamespaceName(ms2)))
 	}
 
 	// Check model server references
@@ -457,6 +474,145 @@ func TestStoreAddOrUpdatePod(t *testing.T) {
 		ms2Info := value.(*modelServer)
 		assert.Equal(t, ms2Info.pods.Len(), 0, "model server 2 should not reference the pod")
 	}
+}
+
+func TestStoreRegisterCallbackUnregister(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+
+	events := make(chan EventData, 1)
+	unregister := s.RegisterCallback("Pod", func(data EventData) { events <- data })
+
+	s.triggerCallbacks("Pod", EventData{EventType: EventAdd})
+	select {
+	case <-events:
+	case <-time.After(time.Second):
+		t.Fatal("registered callback did not fire")
+	}
+
+	// Unregistering twice is safe; the callback must not fire afterwards.
+	unregister()
+	unregister()
+	s.triggerCallbacks("Pod", EventData{EventType: EventAdd})
+	select {
+	case <-events:
+		t.Fatal("unregistered callback still fired")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestStoreUnregisterLeavesOtherCallbacks(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+
+	events := make(chan string, 2)
+	unregisterFirst := s.RegisterCallback("Pod", func(data EventData) { events <- "first" })
+	s.RegisterCallback("Pod", func(data EventData) { events <- "second" })
+
+	unregisterFirst()
+	s.triggerCallbacks("Pod", EventData{EventType: EventAdd})
+
+	select {
+	case got := <-events:
+		assert.Equal(t, "second", got)
+	case <-time.After(time.Second):
+		t.Fatal("remaining callback did not fire")
+	}
+	select {
+	case got := <-events:
+		t.Fatalf("unregistered callback still fired: %q", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestStoreUnregisterStopsRealPodEvents(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+	ms := &aiv1alpha1.ModelServer{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "model1"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod1"}}
+
+	events := make(chan EventData, 1)
+	unregister := s.RegisterCallback("Pod", func(data EventData) { events <- data })
+	unregister()
+
+	assert.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+	select {
+	case <-events:
+		t.Fatal("unregistered callback received a real pod event")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestStoreAddOrUpdatePodFiresPodEvents(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+	ms := &aiv1alpha1.ModelServer{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "model1"}}
+	assert.NoError(t, s.AddOrUpdateModelServer(ms, nil))
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod1"}}
+
+	events := make(chan EventData, 1)
+	s.RegisterCallback("Pod", func(data EventData) { events <- data })
+
+	for _, want := range []EventType{EventAdd, EventUpdate} {
+		assert.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+		select {
+		case got := <-events:
+			assert.Equal(t, EventData{EventType: want, Pod: utils.GetNamespaceName(pod)}, got)
+		case <-time.After(time.Second):
+			t.Fatalf("no Pod %s event fired", want)
+		}
+	}
+}
+
+func TestStoreModelServerFiresModelServerEvents(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+	events := make(chan EventData, 4)
+	s.RegisterCallback("ModelServer", func(data EventData) { events <- data })
+
+	ms := &aiv1alpha1.ModelServer{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "model1"}}
+	msKey := utils.GetNamespaceName(ms)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod1"}}
+	podKey := utils.GetNamespaceName(pod)
+
+	expect := func(want EventType) {
+		t.Helper()
+		select {
+		case got := <-events:
+			assert.Equal(t, EventData{EventType: want, ModelServer: msKey}, got)
+		case <-time.After(time.Second):
+			t.Fatalf("no ModelServer %s event fired", want)
+		}
+	}
+
+	// Add, then every update, then delete.
+	assert.NoError(t, s.AddOrUpdateModelServer(ms, sets.New(podKey)))
+	expect(EventAdd)
+	assert.NoError(t, s.AddOrUpdateModelServer(ms, nil))
+	expect(EventUpdate)
+
+	// Binding an already stored pod changes membership without a Pod event.
+	assert.NoError(t, s.AddOrUpdatePod(pod, nil))
+	assert.NoError(t, s.AppendModelServerToPod(pod, []*aiv1alpha1.ModelServer{ms}))
+	expect(EventUpdate)
+
+	assert.NoError(t, s.DeleteModelServer(msKey))
+	expect(EventDelete)
 }
 
 func TestStoreDeletePod(t *testing.T) {
@@ -476,7 +632,7 @@ func TestStoreDeletePod(t *testing.T) {
 	s := &store{
 		pods:        sync.Map{},
 		modelServer: sync.Map{},
-		callbacks:   make(map[string][]CallbackFunc),
+		callbacks:   make(map[string][]callbackEntry),
 	}
 
 	s.pods.Store(podName, podInfo)
@@ -487,7 +643,7 @@ func TestStoreDeletePod(t *testing.T) {
 	assert.NoError(t, err)
 	_, exists := s.pods.Load(podName)
 	assert.False(t, exists, "pod should be deleted from store")
-	assert.False(t, ms.pods.Contains(podName), "pod should be removed from modelServer set")
+	assert.False(t, ms.pods.Has(podName), "pod should be removed from modelServer set")
 
 	// Delete non-existent pod
 	err = s.DeletePod(types.NamespacedName{Namespace: "default", Name: "notfound"})
@@ -514,7 +670,7 @@ func TestStoreDeletePod_MultiModelServers(t *testing.T) {
 	s := &store{
 		pods:        sync.Map{},
 		modelServer: sync.Map{},
-		callbacks:   make(map[string][]CallbackFunc),
+		callbacks:   make(map[string][]callbackEntry),
 	}
 
 	s.pods.Store(podName, podInfo)
@@ -523,8 +679,8 @@ func TestStoreDeletePod_MultiModelServers(t *testing.T) {
 
 	err := s.DeletePod(podName)
 	assert.NoError(t, err)
-	assert.False(t, ms1.pods.Contains(podName))
-	assert.False(t, ms2.pods.Contains(podName))
+	assert.False(t, ms1.pods.Has(podName))
+	assert.False(t, ms2.pods.Has(podName))
 }
 
 func TestStoreAddOrUpdateModelServer(t *testing.T) {
@@ -545,7 +701,7 @@ func TestStoreAddOrUpdateModelServer(t *testing.T) {
 	if value, ok := s.modelServer.Load(msName); ok {
 		msInfo := value.(*modelServer)
 		assert.NotNil(t, msInfo)
-		assert.True(t, msInfo.pods.Contains(types.NamespacedName{Namespace: "default", Name: "pod1"}))
+		assert.True(t, msInfo.pods.Has(types.NamespacedName{Namespace: "default", Name: "pod1"}))
 	} else {
 		t.Errorf("ModelServer not found in store")
 	}
@@ -557,8 +713,8 @@ func TestStoreAddOrUpdateModelServer(t *testing.T) {
 
 	if value, ok := s.modelServer.Load(msName); ok {
 		msInfo := value.(*modelServer)
-		assert.True(t, msInfo.pods.Contains(types.NamespacedName{Namespace: "default", Name: "pod2"}))
-		assert.False(t, msInfo.pods.Contains(types.NamespacedName{Namespace: "default", Name: "pod1"}))
+		assert.True(t, msInfo.pods.Has(types.NamespacedName{Namespace: "default", Name: "pod2"}))
+		assert.False(t, msInfo.pods.Has(types.NamespacedName{Namespace: "default", Name: "pod1"}))
 	}
 }
 
@@ -589,9 +745,96 @@ func TestStoreDeleteModelServer(t *testing.T) {
 	assert.NoError(t, err)
 	_, exists := s.modelServer.Load(msName)
 	assert.False(t, exists, "modelServer should be deleted")
-	assert.False(t, podInfo.modelServer.Contains(msName), "modelServer ref should be removed from podInfo")
+	assert.False(t, podInfo.modelServer.Has(msName), "modelServer ref should be removed from podInfo")
 	_, podExists := s.pods.Load(podName)
 	assert.False(t, podExists, "pod should be deleted if no modelServer left")
+}
+
+func TestStoreDeleteModelServerEmitsPodDeleteEvent(t *testing.T) {
+	newMS := func(name string) *aiv1alpha1.ModelServer {
+		return &aiv1alpha1.ModelServer{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+		}
+	}
+	podName := types.NamespacedName{Namespace: "default", Name: "pod1"}
+
+	t.Run("pod evicted with its last model server fires the delete event", func(t *testing.T) {
+		s := &store{
+			modelServer: sync.Map{},
+			pods:        sync.Map{},
+			callbacks:   make(map[string][]callbackEntry),
+		}
+		ms := newMS("model1")
+		msName := utils.GetNamespaceName(ms)
+		modelSrv := newModelServer(ms)
+		modelSrv.addPod(podName)
+		s.modelServer.Store(msName, modelSrv)
+		s.pods.Store(podName, &PodInfo{
+			Pod:         &corev1.Pod{},
+			modelServer: sets.New[types.NamespacedName](msName),
+			models:      sets.New[string](),
+		})
+
+		var mu sync.Mutex
+		var deleted []types.NamespacedName
+		var seenInStore atomic.Bool
+		s.RegisterCallback("Pod", func(data EventData) {
+			if data.EventType != EventDelete {
+				return
+			}
+			if _, ok := s.pods.Load(data.Pod); ok {
+				seenInStore.Store(true)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			deleted = append(deleted, data.Pod)
+		})
+
+		assert.NoError(t, s.DeleteModelServer(msName))
+
+		_, podExists := s.pods.Load(podName)
+		assert.False(t, podExists, "pod should be deleted if no modelServer left")
+		assert.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(deleted) == 1 && deleted[0] == podName
+		}, time.Second, 10*time.Millisecond, "Pod delete event should fire for the evicted pod")
+		assert.False(t, seenInStore.Load(), "pod should already be out of the store when the event is dispatched")
+	})
+
+	t.Run("pod kept by another model server fires no event", func(t *testing.T) {
+		s := &store{
+			modelServer: sync.Map{},
+			pods:        sync.Map{},
+			callbacks:   make(map[string][]callbackEntry),
+		}
+		deletedMS, keptMS := newMS("model1"), newMS("model2")
+		deletedName, keptName := utils.GetNamespaceName(deletedMS), utils.GetNamespaceName(keptMS)
+		for ms, name := range map[*aiv1alpha1.ModelServer]types.NamespacedName{deletedMS: deletedName, keptMS: keptName} {
+			modelSrv := newModelServer(ms)
+			modelSrv.addPod(podName)
+			s.modelServer.Store(name, modelSrv)
+		}
+		s.pods.Store(podName, &PodInfo{
+			Pod:         &corev1.Pod{},
+			modelServer: sets.New[types.NamespacedName](deletedName, keptName),
+			models:      sets.New[string](),
+		})
+
+		var fired atomic.Bool
+		s.RegisterCallback("Pod", func(data EventData) {
+			if data.EventType == EventDelete {
+				fired.Store(true)
+			}
+		})
+
+		assert.NoError(t, s.DeleteModelServer(deletedName))
+
+		_, podExists := s.pods.Load(podName)
+		assert.True(t, podExists, "pod should stay while another modelServer still selects it")
+		assert.Never(t, fired.Load, 100*time.Millisecond, 10*time.Millisecond,
+			"no Pod delete event should fire while the pod is still in the store")
+	})
 }
 
 func TestStoreGetPodsByModelServer(t *testing.T) {
@@ -626,6 +869,41 @@ func TestStoreGetPodsByModelServer(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestStoreGetSchedulablePodsByModelServer(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+	}
+	ms := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "model1"},
+	}
+	msName := utils.GetNamespaceName(ms)
+	modelSrv := newModelServer(ms)
+	running := types.NamespacedName{Namespace: "default", Name: "pod-running"}
+	draining := types.NamespacedName{Namespace: "default", Name: "pod-draining"}
+	modelSrv.addPod(running)
+	modelSrv.addPod(draining)
+	s.modelServer.Store(msName, modelSrv)
+
+	now := metav1.Now()
+	runningInfo := &PodInfo{Pod: &corev1.Pod{}, modelServer: sets.New[types.NamespacedName](msName), models: sets.New[string]()}
+	drainingInfo := &PodInfo{
+		Pod:         &corev1.Pod{ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: &now}},
+		modelServer: sets.New[types.NamespacedName](msName),
+		models:      sets.New[string](),
+	}
+	s.pods.Store(running, runningInfo)
+	s.pods.Store(draining, drainingInfo)
+
+	all, err := s.GetPodsByModelServer(msName)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []*PodInfo{runningInfo, drainingInfo}, all, "GetPodsByModelServer must include draining pods")
+
+	schedulable, err := s.GetSchedulablePodsByModelServer(msName)
+	assert.NoError(t, err)
+	assert.Equal(t, []*PodInfo{runningInfo}, schedulable, "GetSchedulablePodsByModelServer must exclude draining pods")
+}
+
 // TestStoreDeleteModelRoute tests various scenarios for DeleteModelRoute method
 func TestStoreDeleteModelRoute(t *testing.T) {
 	t.Run("delete route with model name", func(t *testing.T) {
@@ -633,7 +911,7 @@ func TestStoreDeleteModelRoute(t *testing.T) {
 			routeInfo:           make(map[string]*modelRouteInfo),
 			routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 			loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-			callbacks:           make(map[string][]CallbackFunc),
+			callbacks:           make(map[string][]callbackEntry),
 			requestWaitingQueue: sync.Map{},
 		}
 
@@ -690,7 +968,7 @@ func TestStoreDeleteModelRoute(t *testing.T) {
 			routeInfo:           make(map[string]*modelRouteInfo),
 			routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 			loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-			callbacks:           make(map[string][]CallbackFunc),
+			callbacks:           make(map[string][]callbackEntry),
 			requestWaitingQueue: sync.Map{},
 		}
 
@@ -726,7 +1004,7 @@ func TestStoreDeleteModelRoute(t *testing.T) {
 			routeInfo:           make(map[string]*modelRouteInfo),
 			routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 			loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-			callbacks:           make(map[string][]CallbackFunc),
+			callbacks:           make(map[string][]callbackEntry),
 			requestWaitingQueue: sync.Map{},
 		}
 
@@ -753,7 +1031,7 @@ func TestStoreDeleteModelRoute(t *testing.T) {
 			routeInfo:           make(map[string]*modelRouteInfo),
 			routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 			loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-			callbacks:           make(map[string][]CallbackFunc),
+			callbacks:           make(map[string][]callbackEntry),
 			requestWaitingQueue: sync.Map{},
 		}
 
@@ -809,13 +1087,52 @@ func TestStoreDeleteModelRoute(t *testing.T) {
 	})
 }
 
+func TestStoreRecheckSessionBoostQueues(t *testing.T) {
+	tests := []struct {
+		name         string
+		sessionBoost bool
+		wantHeld     int
+		wantEmpty    int
+	}{
+		{name: "session boost wakes only queues holding requests", sessionBoost: true, wantHeld: 1, wantEmpty: 0},
+		{name: "session boost disabled", sessionBoost: false, wantHeld: 0, wantEmpty: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultFairnessQueueConfig()
+			cfg.SessionBoostEnabled = true
+			busy := func() bool { return false }
+			// Queues are keyed by the requested model name, which here differs from
+			// any backend model name, so the recheck must not rely on that mapping.
+			held := NewRequestPriorityQueueWithConfig(nil, cfg, nil, busy)
+			empty := NewRequestPriorityQueueWithConfig(nil, cfg, nil, busy)
+			defer held.Close()
+			defer empty.Close()
+			err := held.PushRequest(&Request{UserID: "u", ModelName: "route-alias", RequestTime: time.Now(), NotifyChan: make(chan struct{})})
+			assert.NoError(t, err)
+
+			storeCfg := DefaultFairnessQueueConfig()
+			storeCfg.SessionBoostEnabled = tt.sessionBoost
+			s := &store{fairnessQueueConfig: storeCfg}
+			s.requestWaitingQueue.Store("route-alias", held)
+			s.requestWaitingQueue.Store("idle-model", empty)
+
+			s.recheckSessionBoostQueues()
+
+			assert.Equal(t, tt.wantHeld, len(held.recheckCh))
+			assert.Equal(t, tt.wantEmpty, len(empty.recheckCh))
+		})
+	}
+}
+
 // TestStoreDeleteModelRoute_RequestQueueCleanup specifically tests the cleanup of request queues
 func TestStoreDeleteModelRoute_RequestQueueCleanup(t *testing.T) {
 	s := &store{
 		routeInfo:           make(map[string]*modelRouteInfo),
 		routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 		loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-		callbacks:           make(map[string][]CallbackFunc),
+		callbacks:           make(map[string][]callbackEntry),
 		requestWaitingQueue: sync.Map{},
 	}
 
@@ -859,7 +1176,7 @@ func TestStoreDeleteModelRoute_LoraQueueCleanup(t *testing.T) {
 		routeInfo:           make(map[string]*modelRouteInfo),
 		routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 		loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-		callbacks:           make(map[string][]CallbackFunc),
+		callbacks:           make(map[string][]callbackEntry),
 		requestWaitingQueue: sync.Map{},
 	}
 
@@ -902,7 +1219,7 @@ func TestStoreDeleteModelRoute_ConcurrentAccess(t *testing.T) {
 		routeInfo:           make(map[string]*modelRouteInfo),
 		routes:              make(map[string][]*aiv1alpha1.ModelRoute),
 		loraRoutes:          make(map[string][]*aiv1alpha1.ModelRoute),
-		callbacks:           make(map[string][]CallbackFunc),
+		callbacks:           make(map[string][]callbackEntry),
 		requestWaitingQueue: sync.Map{},
 	}
 
@@ -1028,13 +1345,14 @@ func createComplexModelRoute() *aiv1alpha1.ModelRoute {
 
 func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 	tests := []struct {
-		name           string
-		setupStore     func() *store
-		modelName      string
-		request        *http.Request
-		expectedServer types.NamespacedName
-		expectedIsLora bool
-		expectedError  bool
+		name             string
+		setupStore       func() *store
+		modelName        string
+		request          *http.Request
+		expectedServer   types.NamespacedName
+		expectedRuleName string
+		expectedIsLora   bool
+		expectedError    bool
 	}{
 		{
 			name: "match base model route",
@@ -1287,11 +1605,12 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 				s.AddOrUpdateModelRoute(mr)
 				return s
 			},
-			modelName:      "uri-test-model",
-			request:        &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}},
-			expectedServer: types.NamespacedName{Namespace: "default", Name: "v1-server"},
-			expectedIsLora: false,
-			expectedError:  false,
+			modelName:        "uri-test-model",
+			request:          &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}},
+			expectedServer:   types.NamespacedName{Namespace: "default", Name: "v1-server"},
+			expectedRuleName: "v1-prefix-rule",
+			expectedIsLora:   false,
+			expectedError:    false,
 		},
 		{
 			name: "route with URI exact match",
@@ -1337,11 +1656,12 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 				s.AddOrUpdateModelRoute(mr)
 				return s
 			},
-			modelName:      "exact-uri-model",
-			request:        &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}},
-			expectedServer: types.NamespacedName{Namespace: "default", Name: "chat-server"},
-			expectedIsLora: false,
-			expectedError:  false,
+			modelName:        "exact-uri-model",
+			request:          &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}},
+			expectedServer:   types.NamespacedName{Namespace: "default", Name: "chat-server"},
+			expectedRuleName: "exact-chat-rule",
+			expectedIsLora:   false,
+			expectedError:    false,
 		},
 		{
 			name: "route falls back when URI doesn't match",
@@ -1592,7 +1912,7 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := tt.setupStore()
-			target, isLora, _, err := s.MatchModelTarget(tt.modelName, tt.request, "")
+			target, isLora, _, matchedRule, err := s.MatchModelTarget(tt.modelName, tt.request, "")
 
 			if tt.expectedError {
 				assert.Error(t, err)
@@ -1603,6 +1923,10 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 			assert.Equal(t, tt.expectedIsLora, isLora)
 			assert.Equal(t, ModelTargetKindModelServer, target.Kind)
 			assert.Equal(t, tt.expectedServer, target.Name)
+			assert.NotNil(t, matchedRule, "a successful match must return the matched rule")
+			if tt.expectedRuleName != "" {
+				assert.Equal(t, tt.expectedRuleName, matchedRule.Name)
+			}
 		})
 	}
 }
@@ -1680,7 +2004,7 @@ func TestStoreMatchModelTargetExternalProvider(t *testing.T) {
 	}
 	assert.NoError(t, s.AddOrUpdateModelRoute(mr))
 
-	target, isLora, route, err := s.MatchModelTarget("gpt-router", req, "")
+	target, isLora, route, _, err := s.MatchModelTarget("gpt-router", req, "")
 	assert.NoError(t, err)
 	assert.False(t, isLora)
 	assert.Equal(t, mr, route)
@@ -1703,7 +2027,7 @@ func TestStoreMatchesModelBoosterSpecName(t *testing.T) {
 	store := New()
 	assert.NoError(t, store.AddOrUpdateModelRoute(route))
 
-	target, isLora, matchedRoute, err := store.MatchModelTarget(
+	target, isLora, matchedRoute, _, err := store.MatchModelTarget(
 		model.Spec.Name,
 		&http.Request{URL: &url.URL{Path: "/v1/chat/completions"}},
 		"",
@@ -1768,10 +2092,10 @@ func TestAddOrUpdateModelRoute_UpdatesLoraRoutes(t *testing.T) {
 	assert.NoError(t, s.AddOrUpdateModelRoute(mr))
 
 	req := &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}}
-	_, _, _, err := s.MatchModelTarget("math-lora", req, "")
+	_, _, _, _, err := s.MatchModelTarget("math-lora", req, "")
 	assert.Error(t, err)
 
-	target, isLora, _, err := s.MatchModelTarget("code-lora", req, "")
+	target, isLora, _, _, err := s.MatchModelTarget("code-lora", req, "")
 	assert.NoError(t, err)
 	assert.True(t, isLora)
 	assert.Equal(t, ModelTargetKindModelServer, target.Kind)
@@ -1806,7 +2130,7 @@ func TestAddOrUpdateModelRoute_UpdatesGatewayRoutes(t *testing.T) {
 	s.routeMutex.RLock()
 	_, exists := s.gatewayModelRoutes["default/gateway-a"]
 	assert.False(t, exists)
-	assert.True(t, s.gatewayModelRoutes["default/gateway-b"].Contains("default/route"))
+	assert.True(t, s.gatewayModelRoutes["default/gateway-b"].Has("default/route"))
 	s.routeMutex.RUnlock()
 }
 
@@ -1992,7 +2316,7 @@ func TestAddOrUpdatePod_MetricsPreservedOnUpdate(t *testing.T) {
 
 			models := podInfo.GetModels()
 			for _, m := range tc.wantModels {
-				assert.True(t, models.Contains(m), "model %s lost after pod update", m)
+				assert.True(t, models.Has(m), "model %s lost after pod update", m)
 			}
 			assert.Equal(t, len(tc.wantModels), models.Len(),
 				"model count changed after pod update")
@@ -2098,7 +2422,7 @@ func TestAddOrUpdatePod_ModelServerChangePreservesMetrics(t *testing.T) {
 		"TTFT lost during model server reassignment")
 
 	models := podInfo.GetModels()
-	assert.True(t, models.Contains("model-a"), "model lost during model server reassignment")
+	assert.True(t, models.Has("model-a"), "model lost during model server reassignment")
 }
 
 func TestSelectDestination_EmptyTargets(t *testing.T) {
@@ -2219,7 +2543,7 @@ func TestMatchModelTarget_EmptyTargetModels_NoPanic(t *testing.T) {
 
 	// Before the fix this would panic. After the fix it returns an error.
 	assert.NotPanics(t, func() {
-		_, _, _, err := s.MatchModelTarget("my-model", req, "")
+		_, _, _, _, err := s.MatchModelTarget("my-model", req, "")
 		assert.Error(t, err)
 	})
 }
@@ -2262,7 +2586,7 @@ func TestMatchModelTarget_EmptyTargetModels_FallsThrough(t *testing.T) {
 	s.AddOrUpdateModelRoute(mr)
 
 	req := &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}}
-	target, _, _, err := s.MatchModelTarget("my-model", req, "")
+	target, _, _, _, err := s.MatchModelTarget("my-model", req, "")
 	assert.NoError(t, err)
 	assert.Equal(t, ModelTargetKindModelServer, target.Kind)
 	assert.Equal(t, types.NamespacedName{Namespace: "default", Name: "good-server"}, target.Name)
@@ -2581,7 +2905,7 @@ func TestMatchModelTarget_GatewayScoped(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := tt.setupStore()
-			target, isLora, _, err := s.MatchModelTarget(tt.modelName, tt.request, tt.gatewayKey)
+			target, isLora, _, _, err := s.MatchModelTarget(tt.modelName, tt.request, tt.gatewayKey)
 
 			if tt.expectedError {
 				assert.Error(t, err)
@@ -2807,7 +3131,7 @@ func TestGCRegexCacheDropsUnreferencedPatterns(t *testing.T) {
 	assert.NoError(t, s.AddOrUpdateModelRoute(regexModelRoute("default", "r1", "m1", pattern)))
 
 	req := &http.Request{URL: &url.URL{Path: "/v1/gc-me"}, Header: http.Header{}}
-	_, _, _, err := s.MatchModelTarget("m1", req, "")
+	_, _, _, _, err := s.MatchModelTarget("m1", req, "")
 	assert.NoError(t, err)
 	assert.Equal(t, []string{pattern}, cachedPatterns(s), "pattern should be cached after a matching request")
 
@@ -2822,7 +3146,7 @@ func TestGCRegexCacheKeepsPatternsStillInUse(t *testing.T) {
 	assert.NoError(t, s.AddOrUpdateModelRoute(regexModelRoute("default", "r2", "m2", shared)))
 
 	req := &http.Request{URL: &url.URL{Path: "/v1/shared"}, Header: http.Header{}}
-	_, _, _, err := s.MatchModelTarget("m1", req, "")
+	_, _, _, _, err := s.MatchModelTarget("m1", req, "")
 	assert.NoError(t, err)
 	assert.Equal(t, []string{shared}, cachedPatterns(s))
 
@@ -2853,7 +3177,7 @@ func TestRegexCacheUnderRouteChurn(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					_, _, _, _ = s.MatchModelTarget("stable-model", req, "")
+					_, _, _, _, _ = s.MatchModelTarget("stable-model", req, "")
 				}
 			}
 		}()
@@ -2905,4 +3229,896 @@ func BenchmarkSelectRuleRegex(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestGetPodWorkloadPort(t *testing.T) {
+	workloadPort := int32(8000)
+	endpointPort := "9000"
+
+	tests := []struct {
+		name         string
+		workloadPort int32
+		annotations  map[string]string
+		expected     uint32
+	}{
+		{
+			name:         "workload port only",
+			workloadPort: workloadPort,
+			expected:     8000,
+		},
+		{
+			name:         "endpoint port overrides workload port",
+			workloadPort: workloadPort,
+			annotations:  map[string]string{utils.EndpointPortAnnotation: endpointPort},
+			expected:     9000,
+		},
+		{
+			// Static endpoints may declare every port per endpoint, leaving
+			// spec.workloadPort unset.
+			name:        "endpoint port without workload port",
+			annotations: map[string]string{utils.EndpointPortAnnotation: endpointPort},
+			expected:    9000,
+		},
+		{
+			name:     "no port configured",
+			expected: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New().(*store)
+			ms := &aiv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ms"},
+				Spec: aiv1alpha1.ModelServerSpec{
+					WorkloadPort: aiv1alpha1.WorkloadPort{Port: tt.workloadPort},
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   "default",
+					Name:        "pod1",
+					Annotations: tt.annotations,
+				},
+			}
+			assert.NoError(t, s.AddOrUpdateModelServer(ms, nil))
+			assert.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+
+			podInfo := s.GetPodInfo(utils.GetNamespaceName(pod))
+			assert.NotNil(t, podInfo)
+			assert.Equal(t, tt.expected, s.getPodWorkloadPort(podInfo))
+		})
+	}
+}
+
+func newUpdateTestPodInfo(engine, podIP string, withPod bool) *PodInfo {
+	podInfo := &PodInfo{
+		engine: engine,
+		models: sets.New[string](),
+	}
+	if withPod {
+		podInfo.Pod = &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod1"},
+			Status:     corev1.PodStatus{PodIP: podIP},
+		}
+	}
+	return podInfo
+}
+
+func TestUpdatePodMetricsReturnValue(t *testing.T) {
+	tests := []struct {
+		name           string
+		engine         string
+		podIP          string
+		withPod        bool
+		metricsFn      func(string, *corev1.Pod, uint32, map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram)
+		want           bool
+		wantCalls      int64
+		wantWaitingNum float64
+	}{
+		{
+			name:    "gauge metrics fetched",
+			engine:  "vLLM",
+			podIP:   "10.0.0.1",
+			withPod: true,
+			metricsFn: func(_ string, _ *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+				return map[string]float64{utils.RequestWaitingNum: 3}, nil
+			},
+			want:           true,
+			wantCalls:      1,
+			wantWaitingNum: 3,
+		},
+		{
+			// backend.GetPodMetrics returns nil, nil on HTTP errors and timeouts.
+			name:    "metrics fetch failed",
+			engine:  "vLLM",
+			podIP:   "10.0.0.1",
+			withPod: true,
+			metricsFn: func(_ string, _ *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+				return nil, nil
+			},
+			want:      false,
+			wantCalls: 1,
+		},
+		{name: "engine not set", engine: "", podIP: "10.0.0.1", withPod: true, want: false, wantCalls: 0},
+		{name: "pod not set", engine: "vLLM", withPod: false, want: false, wantCalls: 0},
+		{name: "pod IP not assigned", engine: "vLLM", podIP: "", withPod: true, want: false, wantCalls: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inspector := &fakePodRuntimeInspector{metricsFn: tt.metricsFn}
+			s := &store{podRuntimeInspector: inspector}
+			podInfo := newUpdateTestPodInfo(tt.engine, tt.podIP, tt.withPod)
+
+			got := s.updatePodMetrics(podInfo)
+
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantCalls, inspector.metricsCalls.Load())
+			assert.Equal(t, tt.wantWaitingNum, podInfo.GetRequestWaitingNum())
+		})
+	}
+}
+
+func TestUpdatePodModelsReturnValue(t *testing.T) {
+	tests := []struct {
+		name       string
+		engine     string
+		podIP      string
+		withPod    bool
+		modelsFn   func(string, *corev1.Pod, uint32) ([]string, error)
+		want       bool
+		wantCalls  int64
+		wantModels []string
+	}{
+		{
+			name:    "models fetched",
+			engine:  "vLLM",
+			podIP:   "10.0.0.1",
+			withPod: true,
+			modelsFn: func(_ string, _ *corev1.Pod, _ uint32) ([]string, error) {
+				return []string{"llama"}, nil
+			},
+			want:       true,
+			wantCalls:  1,
+			wantModels: []string{"llama"},
+		},
+		{
+			name:    "models fetch failed",
+			engine:  "vLLM",
+			podIP:   "10.0.0.1",
+			withPod: true,
+			modelsFn: func(_ string, _ *corev1.Pod, _ uint32) ([]string, error) {
+				return nil, errors.New("connection refused")
+			},
+			want:      false,
+			wantCalls: 1,
+		},
+		{
+			name:      "engine not set",
+			engine:    "",
+			podIP:     "10.0.0.1",
+			withPod:   true,
+			want:      false,
+			wantCalls: 0,
+		},
+		{
+			name:      "pod not set",
+			engine:    "vLLM",
+			withPod:   false,
+			want:      false,
+			wantCalls: 0,
+		},
+		{
+			name:      "pod IP not assigned",
+			engine:    "vLLM",
+			podIP:     "",
+			withPod:   true,
+			want:      false,
+			wantCalls: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inspector := &fakePodRuntimeInspector{modelsFn: tt.modelsFn}
+			s := &store{podRuntimeInspector: inspector}
+			podInfo := newUpdateTestPodInfo(tt.engine, tt.podIP, tt.withPod)
+
+			got := s.updatePodModels(podInfo)
+
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantCalls, inspector.modelsCalls.Load())
+			assert.ElementsMatch(t, tt.wantModels, sets.List(podInfo.models))
+		})
+	}
+}
+
+// newHeldSessionBoostQueue returns a session-boost queue holding one request.
+// The queue's dequeue loop is not started, so a recheck signal stays buffered
+// in recheckCh where the test can observe it.
+func newHeldSessionBoostQueue(t *testing.T) *RequestPriorityQueue {
+	t.Helper()
+	cfg := DefaultFairnessQueueConfig()
+	cfg.SessionBoostEnabled = true
+	busy := func() bool { return false }
+	q := NewRequestPriorityQueueWithConfig(nil, cfg, nil, busy)
+	t.Cleanup(q.Close)
+	err := q.PushRequest(&Request{UserID: "u", ModelName: "llama", RequestTime: time.Now(), NotifyChan: make(chan struct{})})
+	assert.NoError(t, err)
+	return q
+}
+
+func newSessionBoostStoreConfig() FairnessQueueConfig {
+	cfg := DefaultFairnessQueueConfig()
+	cfg.SessionBoostEnabled = true
+	return cfg
+}
+
+func TestStoreRunRecheckNotBlockedBySlowPod(t *testing.T) {
+	gauge := map[string]float64{utils.RequestWaitingNum: 0}
+
+	tests := []struct {
+		name        string
+		fastMetrics map[string]float64
+		fastModels  error
+		wantRecheck int
+	}{
+		{name: "metrics and models fetched", fastMetrics: gauge, fastModels: nil, wantRecheck: 1},
+		{name: "only metrics fetched", fastMetrics: gauge, fastModels: errors.New("connection refused"), wantRecheck: 1},
+		{name: "only models fetched", fastMetrics: nil, fastModels: nil, wantRecheck: 1},
+		{name: "both fetches failed", fastMetrics: nil, fastModels: errors.New("connection refused"), wantRecheck: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The slow pod blocks in its metrics fetch until released, standing in
+			// for a Ready pod whose metrics endpoint hangs. Both of its fetches
+			// fail, so it never sends a recheck signal of its own.
+			releaseSlow := make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseSlow) })
+			defer release()
+
+			inspector := &fakePodRuntimeInspector{
+				metricsFn: func(_ string, pod *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+					if pod.Name == "slow" {
+						<-releaseSlow
+						return nil, nil
+					}
+					return tt.fastMetrics, nil
+				},
+				modelsFn: func(_ string, pod *corev1.Pod, _ uint32) ([]string, error) {
+					if pod.Name == "slow" {
+						return nil, errors.New("connection refused")
+					}
+					if tt.fastModels != nil {
+						return nil, tt.fastModels
+					}
+					return []string{"llama"}, nil
+				},
+			}
+
+			s := &store{
+				fairnessQueueConfig:   newSessionBoostStoreConfig(),
+				initialSynced:         &atomic.Bool{},
+				metricsScrapeInterval: time.Hour, // a single round is enough
+				podRuntimeInspector:   inspector,
+			}
+			for _, name := range []string{"slow", "fast"} {
+				s.pods.Store(types.NamespacedName{Namespace: "default", Name: name}, &PodInfo{
+					Pod: &corev1.Pod{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+						Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+					},
+					engine: "vLLM",
+					models: sets.New[string](),
+				})
+			}
+			held := newHeldSessionBoostQueue(t)
+			s.requestWaitingQueue.Store("llama", held)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			s.Run(ctx)
+
+			// Phase 1: while the slow pod is still blocked, the fast pod's
+			// refresh must already have signalled the held queue.
+			if tt.wantRecheck > 0 {
+				assert.Eventually(t, func() bool {
+					return len(held.recheckCh) == tt.wantRecheck
+				}, 5*time.Second, 10*time.Millisecond)
+				assert.False(t, s.HasSynced(), "scrape round should still be waiting on the slow pod")
+			}
+
+			// Phase 2: once the round completes, every pod goroutine has
+			// returned, so the signal count is final.
+			release()
+			assert.Eventually(t, s.HasSynced, 5*time.Second, 10*time.Millisecond)
+			assert.Equal(t, tt.wantRecheck, len(held.recheckCh))
+		})
+	}
+}
+
+func TestStoreAddOrUpdatePodRecheck(t *testing.T) {
+	gauge := map[string]float64{utils.RequestWaitingNum: 0}
+
+	tests := []struct {
+		name        string
+		metrics     map[string]float64
+		modelsErr   error
+		wantRecheck int
+	}{
+		{name: "metrics and models fetched", metrics: gauge, modelsErr: nil, wantRecheck: 1},
+		{name: "only metrics fetched", metrics: gauge, modelsErr: errors.New("connection refused"), wantRecheck: 1},
+		{name: "only models fetched", metrics: nil, modelsErr: nil, wantRecheck: 1},
+		{name: "both fetches failed", metrics: nil, modelsErr: errors.New("connection refused"), wantRecheck: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inspector := &fakePodRuntimeInspector{
+				metricsFn: func(_ string, _ *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+					return tt.metrics, nil
+				},
+				modelsFn: func(_ string, _ *corev1.Pod, _ uint32) ([]string, error) {
+					if tt.modelsErr != nil {
+						return nil, tt.modelsErr
+					}
+					return []string{"llama"}, nil
+				},
+			}
+			s := &store{
+				fairnessQueueConfig: newSessionBoostStoreConfig(),
+				podRuntimeInspector: inspector,
+			}
+			held := newHeldSessionBoostQueue(t)
+			s.requestWaitingQueue.Store("llama", held)
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod1"},
+				Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+			}
+			ms := &aiv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ms1"},
+				Spec:       aiv1alpha1.ModelServerSpec{InferenceEngine: aiv1alpha1.VLLM},
+			}
+
+			err := s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms})
+
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantRecheck, len(held.recheckCh))
+		})
+	}
+}
+
+func TestStorePodRemovalRechecksHeldRequests(t *testing.T) {
+	ms1 := types.NamespacedName{Namespace: "default", Name: "ms1"}
+	ms2 := types.NamespacedName{Namespace: "default", Name: "ms2"}
+	podName := func(name string) types.NamespacedName {
+		return types.NamespacedName{Namespace: "default", Name: name}
+	}
+
+	tests := []struct {
+		name         string
+		pods         map[string][]types.NamespacedName // pod name -> model servers it belongs to
+		remove       func(s *store) error
+		wantAdmitted bool
+	}{
+		{
+			name:         "DeletePod removes the last serving pod",
+			pods:         map[string][]types.NamespacedName{"busy": {ms1}},
+			remove:       func(s *store) error { return s.DeletePod(podName("busy")) },
+			wantAdmitted: true,
+		},
+		{
+			name:         "DeletePod leaves a busy pod serving",
+			pods:         map[string][]types.NamespacedName{"busy-1": {ms1}, "busy-2": {ms1}},
+			remove:       func(s *store) error { return s.DeletePod(podName("busy-1")) },
+			wantAdmitted: false,
+		},
+		{
+			name:         "DeleteModelServer removes the last serving pod",
+			pods:         map[string][]types.NamespacedName{"busy": {ms1}},
+			remove:       func(s *store) error { return s.DeleteModelServer(ms1) },
+			wantAdmitted: true,
+		},
+		{
+			name:         "DeleteModelServer keeps a pod still owned by another model server",
+			pods:         map[string][]types.NamespacedName{"busy-1": {ms1}, "busy-2": {ms1, ms2}},
+			remove:       func(s *store) error { return s.DeleteModelServer(ms1) },
+			wantAdmitted: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &store{
+				fairnessQueueConfig: newSessionBoostStoreConfig(),
+				routes: map[string][]*aiv1alpha1.ModelRoute{
+					"llama": {sessionBoostTestRoute("llama", nil, sessionBoostTestRule(nil, "ms1", "ms2"))},
+				},
+			}
+			msPods := map[types.NamespacedName]sets.Set[types.NamespacedName]{}
+			for name, servers := range tt.pods {
+				s.pods.Store(podName(name), &PodInfo{
+					Pod: &corev1.Pod{
+						ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+						Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+					},
+					engine:            "vLLM",
+					modelServer:       sets.New(servers...),
+					models:            sets.New[string]("llama"),
+					RequestWaitingNum: 5, // every pod is busy, so the request is held
+				})
+				for _, ms := range servers {
+					if msPods[ms] == nil {
+						msPods[ms] = sets.New[types.NamespacedName]()
+					}
+					msPods[ms].Insert(podName(name))
+				}
+			}
+			for ms, pods := range msPods {
+				s.modelServer.Store(ms, &modelServer{pods: pods})
+			}
+
+			// Wrap the store's real checker to count completed evaluations, which
+			// tells the test when the queue has acted on a signal.
+			var checks atomic.Int64
+			checker := s.makeBackendWaitingChecker("llama")
+			q := NewRequestPriorityQueueWithConfig(nil, s.fairnessQueueConfig, nil, func() bool {
+				defer checks.Add(1)
+				return checker()
+			})
+			q.podCounter = s.makeBackendPodCounter("llama")
+			t.Cleanup(q.Close)
+			s.requestWaitingQueue.Store("llama", q)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go q.Run(ctx, 0)
+
+			req := &Request{UserID: "u", ModelName: "llama", RequestTime: time.Now(), NotifyChan: make(chan struct{})}
+			assert.NoError(t, q.PushRequest(req))
+
+			// The arrival is evaluated against busy pods and held.
+			assert.Eventually(t, func() bool { return checks.Load() >= 1 }, 5*time.Second, 10*time.Millisecond)
+			assert.False(t, isClosed(req.NotifyChan), "request should be held while all pods are busy")
+
+			assert.NoError(t, tt.remove(s))
+
+			// The removal must make the queue re-evaluate admission.
+			assert.Eventually(t, func() bool { return checks.Load() >= 2 }, 5*time.Second, 10*time.Millisecond)
+			if tt.wantAdmitted {
+				assert.Eventually(t, func() bool { return isClosed(req.NotifyChan) }, 5*time.Second, 10*time.Millisecond)
+			} else {
+				assert.False(t, isClosed(req.NotifyChan), "request should stay held while a busy pod remains")
+			}
+		})
+	}
+}
+
+func isClosed(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// sessionBoostTestRoute returns a ModelRoute in the default namespace with the given rules.
+func sessionBoostTestRoute(model string, loras []string, rules ...*aiv1alpha1.Rule) *aiv1alpha1.ModelRoute {
+	return &aiv1alpha1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route-" + model},
+		Spec:       aiv1alpha1.ModelRouteSpec{ModelName: model, LoraAdapters: loras, Rules: rules},
+	}
+}
+
+// sessionBoostTestRule returns a rule routing to the listed ModelServers. A
+// non-nil weights slice sets the weight of each target in order.
+func sessionBoostTestRule(weights []uint32, servers ...string) *aiv1alpha1.Rule {
+	rule := &aiv1alpha1.Rule{}
+	for i, server := range servers {
+		target := &aiv1alpha1.TargetModel{ModelServerName: server}
+		if weights != nil {
+			target.Weight = &weights[i]
+		}
+		rule.TargetModels = append(rule.TargetModels, target)
+	}
+	return rule
+}
+
+func TestSessionBoostBackendPods(t *testing.T) {
+	externalRoute := sessionBoostTestRoute("external", nil, &aiv1alpha1.Rule{
+		TargetModels: []*aiv1alpha1.TargetModel{{ExternalModelProviderName: "provider"}},
+	})
+	// Routes the base model to ms1 and the LoRA adapter to ms2.
+	splitRoute := func() *aiv1alpha1.ModelRoute {
+		loraRule := sessionBoostTestRule(nil, "ms2")
+		loraRule.ModelMatch = &aiv1alpha1.ModelMatch{Body: &aiv1alpha1.BodyMatch{Model: ptr("lora-a")}}
+		return sessionBoostTestRoute("alias", []string{"lora-a"}, loraRule, sessionBoostTestRule(nil, "ms1"))
+	}
+
+	tests := []struct {
+		name         string
+		route        *aiv1alpha1.ModelRoute
+		queue        string
+		busyPods     []string // pods with requests waiting in the engine
+		wantPods     []string
+		wantCapacity bool
+	}{
+		{
+			name:         "route model name differs from the model served by the pods",
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1")),
+			queue:        "alias",
+			busyPods:     []string{"pod-1"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: true,
+		},
+		{
+			name:         "all routed pods are busy",
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1")),
+			queue:        "alias",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "pods of model servers the route does not target are ignored",
+			route:        sessionBoostTestRoute("served", nil, sessionBoostTestRule(nil, "ms1")),
+			queue:        "served",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "LoRA adapter counts only routed pods that loaded the adapter",
+			route:        sessionBoostTestRoute("base", []string{"lora-a"}, sessionBoostTestRule(nil, "ms2")),
+			queue:        "lora-a",
+			busyPods:     []string{"pod-3"},
+			wantPods:     []string{"pod-3"},
+			wantCapacity: false,
+		},
+		{
+			name:         "rule whose body model match names another model is skipped",
+			route:        splitRoute(),
+			queue:        "alias",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "rule whose body model match names the LoRA adapter is used",
+			route:        splitRoute(),
+			queue:        "lora-a",
+			wantPods:     []string{"pod-3"},
+			wantCapacity: true,
+		},
+		{
+			name:         "zero-weight targets are ignored",
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule([]uint32{1, 0}, "ms1", "ms3")),
+			queue:        "alias",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "pods shared by targets of several rules are counted once",
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1"), sessionBoostTestRule(nil, "ms2", "ms-missing")),
+			queue:        "alias",
+			wantPods:     []string{"pod-1", "pod-2", "pod-3"},
+			wantCapacity: true,
+		},
+		{
+			name:         "external model provider targets have no backend pods",
+			route:        externalRoute,
+			queue:        "external",
+			wantCapacity: true,
+		},
+		{
+			name:         "model without a route has no backend pods",
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1")),
+			queue:        "unknown",
+			wantCapacity: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestRouteStore()
+			assert.NoError(t, s.AddOrUpdateModelRoute(tt.route))
+
+			// ms1 = {pod-1, pod-2}, ms2 = {pod-2, pod-3}, ms3 = {pod-4}. Every pod serves
+			// model "served" and only pod-3 has loaded the LoRA adapter "lora-a".
+			servers := map[string][]string{
+				"ms1": {"pod-1", "pod-2"},
+				"ms2": {"pod-2", "pod-3"},
+				"ms3": {"pod-4"},
+			}
+			busy := sets.New(tt.busyPods...)
+			for ms, pods := range servers {
+				names := sets.New[types.NamespacedName]()
+				for _, pod := range pods {
+					name := types.NamespacedName{Namespace: "default", Name: pod}
+					names.Insert(name)
+					waiting := 0.0
+					if busy.Has(pod) {
+						waiting = 3
+					}
+					models := sets.New("served")
+					if pod == "pod-3" {
+						models.Insert("lora-a")
+					}
+					s.pods.Store(name, &PodInfo{
+						Pod:               &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: pod}},
+						models:            models,
+						RequestWaitingNum: waiting,
+					})
+				}
+				s.modelServer.Store(types.NamespacedName{Namespace: "default", Name: ms}, &modelServer{pods: names})
+			}
+
+			var gotPods []string
+			for _, pod := range s.sessionBoostBackendPods(tt.queue) {
+				gotPods = append(gotPods, pod.Pod.Name)
+			}
+			assert.ElementsMatch(t, tt.wantPods, gotPods)
+			assert.Equal(t, len(tt.wantPods), s.makeBackendPodCounter(tt.queue)())
+			assert.Equal(t, tt.wantCapacity, s.makeBackendWaitingChecker(tt.queue)())
+		})
+	}
+}
+
+func TestStoreUnregisterClearsBackingArraySlot(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+
+	unregister := s.RegisterCallback("Pod", func(EventData) {})
+	unregister()
+
+	entries := s.callbacks["Pod"]
+	assert.Empty(t, entries)
+	for _, e := range entries[:cap(entries)] {
+		assert.Nil(t, e.fn, "the vacated slot must not retain the callback")
+	}
+}
+
+func TestStoreUnregisterTailKeepsRemainingCallbacks(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+
+	events := make(chan string, 2)
+	s.RegisterCallback("Pod", func(EventData) { events <- "first" })
+	unregisterSecond := s.RegisterCallback("Pod", func(EventData) { events <- "second" })
+
+	unregisterSecond()
+	s.triggerCallbacks("Pod", EventData{EventType: EventAdd})
+
+	select {
+	case got := <-events:
+		assert.Equal(t, "first", got)
+	case <-time.After(time.Second):
+		t.Fatal("remaining callback did not fire")
+	}
+	entries := s.callbacks["Pod"]
+	assert.Len(t, entries, 1)
+	for _, e := range entries[:cap(entries)][1:] {
+		assert.Nil(t, e.fn, "the vacated slot must not retain the callback")
+	}
+}
+
+// TestSchedulerProfileUpdateEventGatedOnSpecChange verifies a spec-identical
+// update (status/label churn, duplicate apply) does not fire the
+// "SchedulerProfile" callback: rebuilding a serving plugin chain must follow
+// the spec content, not the event count.
+func TestSchedulerProfileUpdateEventGatedOnSpecChange(t *testing.T) {
+	s := New()
+	events := make(chan EventData, 4)
+	s.RegisterCallback("SchedulerProfile", func(data EventData) {
+		events <- data
+	})
+
+	profile := &aiv1alpha1.SchedulerProfile{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p1", ResourceVersion: "1"},
+		Spec: aiv1alpha1.SchedulerProfileSpec{
+			Plugins: aiv1alpha1.Plugins{
+				Score: []aiv1alpha1.PluginWithWeight{{Name: "random", Weight: 1}},
+			},
+		},
+	}
+	s.AddOrUpdateSchedulerProfile(profile)
+	select {
+	case data := <-events:
+		assert.Equal(t, EventAdd, data.EventType)
+	case <-time.After(time.Second):
+		t.Fatal("the first add must fire the callback")
+	}
+
+	// Identical spec, different metadata: no event.
+	bumped := profile.DeepCopy()
+	bumped.ResourceVersion = "2"
+	bumped.Labels = map[string]string{"team": "llm"}
+	s.AddOrUpdateSchedulerProfile(bumped)
+	select {
+	case data := <-events:
+		t.Fatalf("a spec-identical update must not fire the callback, got %v", data.EventType)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Real spec change: event fires.
+	changed := profile.DeepCopy()
+	changed.ResourceVersion = "3"
+	changed.Spec.Plugins.Score[0].Weight = 2
+	s.AddOrUpdateSchedulerProfile(changed)
+	select {
+	case data := <-events:
+		assert.Equal(t, EventUpdate, data.EventType)
+	case <-time.After(time.Second):
+		t.Fatal("a spec change must fire the update callback")
+	}
+
+	// Delete: event fires with the last-known object.
+	s.DeleteSchedulerProfile(types.NamespacedName{Namespace: "default", Name: "p1"})
+	select {
+	case data := <-events:
+		assert.Equal(t, EventDelete, data.EventType)
+	case <-time.After(time.Second):
+		t.Fatal("the delete must fire the callback")
+	}
+}
+
+func newModelServerWithProfileRef(namespace, name, profile string) *aiv1alpha1.ModelServer {
+	ms := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+	}
+	if profile != "" {
+		ms.Spec.TrafficPolicy = &aiv1alpha1.TrafficPolicy{
+			LoadBalancer: &aiv1alpha1.LoadBalancer{SchedulerProfile: &profile},
+		}
+	}
+	return ms
+}
+
+// TestSchedulerProfileReferenceIndex verifies the reverse Profile-to-MS
+// index tracks the reference relation through add, switch and delete.
+func TestSchedulerProfileReferenceIndex(t *testing.T) {
+	s := New().(*store)
+	p1 := types.NamespacedName{Namespace: "default", Name: "p1"}
+	p2 := types.NamespacedName{Namespace: "default", Name: "p2"}
+	count := func(key types.NamespacedName) int {
+		return s.GetModelServerCountForSchedulerProfile(key)
+	}
+
+	// A ModelServer referencing an absent profile still registers: the
+	// entry must exist so a later profile add can find its referrers.
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms1", "p1"), nil)
+	assert.Equal(t, 1, count(p1))
+	assert.Nil(t, s.GetSchedulerProfile(p1), "the profile itself is absent")
+
+	// A second ModelServer on the same profile accumulates.
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms2", "p1"), nil)
+	assert.Equal(t, 2, count(p1))
+
+	// Switching ms1 to p2 moves the reference between the two keys.
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms1", "p2"), nil)
+	assert.Equal(t, 1, count(p1))
+	assert.Equal(t, 1, count(p2))
+
+	// Deleting ms2 releases its reference.
+	s.DeleteModelServer(types.NamespacedName{Namespace: "default", Name: "ms2"})
+	assert.Equal(t, 0, count(p1))
+	assert.Equal(t, 1, count(p2))
+
+	// A ModelServer without a reference touches no index entry.
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms3", ""), nil)
+	assert.Equal(t, 1, count(p2))
+	assert.Equal(t, 0, count(types.NamespacedName{Namespace: "default", Name: "p3"}))
+}
+
+// TestSchedulerProfileReferenceIndexDanglingRetention verifies a reference
+// outlives its profile: deleting a SchedulerProfile keeps the referrers so
+// a same-name recreate can build for them, and the entry is only dropped
+// when the last referrer goes away.
+func TestSchedulerProfileReferenceIndexDanglingRetention(t *testing.T) {
+	s := New().(*store)
+	key := types.NamespacedName{Namespace: "default", Name: "p1"}
+	msName := types.NamespacedName{Namespace: "default", Name: "ms1"}
+	profile := &aiv1alpha1.SchedulerProfile{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p1"},
+	}
+
+	// The reference can even register while the profile is absent, so a
+	// later profile add finds its referrers.
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms1", "p1"), nil)
+	assert.Equal(t, 1, s.GetModelServerCountForSchedulerProfile(key))
+	assert.Nil(t, s.GetSchedulerProfile(key))
+
+	// The profile lands: the existing entry gains the object.
+	s.AddOrUpdateSchedulerProfile(profile)
+	assert.NotNil(t, s.GetSchedulerProfile(key))
+	assert.Equal(t, 1, s.GetModelServerCountForSchedulerProfile(key))
+
+	// Deleting a profile that EXISTS and is referenced: the referrer must
+	// survive the delete, so a same-name recreate can build for it.
+	s.DeleteSchedulerProfile(key)
+	assert.Nil(t, s.GetSchedulerProfile(key))
+	assert.Equal(t, 1, s.GetModelServerCountForSchedulerProfile(key),
+		"the dangling reference must be retained for a later recreate")
+
+	// Recreate with the same name: the referrer is already registered.
+	s.AddOrUpdateSchedulerProfile(profile)
+	assert.NotNil(t, s.GetSchedulerProfile(key))
+	assert.Equal(t, 1, s.GetModelServerCountForSchedulerProfile(key))
+
+	// The last referrer going away keeps the entry: the profile itself
+	// exists and must stay queryable.
+	s.DeleteModelServer(msName)
+	assert.Equal(t, 0, s.GetModelServerCountForSchedulerProfile(key))
+	s.schedulerProfilesMu.RLock()
+	_, entryExists := s.schedulerProfiles[key]
+	s.schedulerProfilesMu.RUnlock()
+	assert.True(t, entryExists, "an existing profile must stay queryable without referrers")
+
+	// An absent profile whose last referrer leaves is dropped entirely.
+	s.DeleteSchedulerProfile(key)
+	s.schedulerProfilesMu.RLock()
+	_, entryExists = s.schedulerProfiles[key]
+	s.schedulerProfilesMu.RUnlock()
+	assert.False(t, entryExists, "an absent profile with no referrers must be dropped")
+
+	// A standalone unreferenced profile stays queryable.
+	s.AddOrUpdateSchedulerProfile(&aiv1alpha1.SchedulerProfile{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "solo"},
+	})
+	s.schedulerProfilesMu.RLock()
+	_, soloExists := s.schedulerProfiles[types.NamespacedName{Namespace: "default", Name: "solo"}]
+	s.schedulerProfilesMu.RUnlock()
+	assert.True(t, soloExists, "an unreferenced profile must stay queryable")
+}
+
+// TestSchedulerProfileReferenceEventsFireOnChangeOnly verifies the
+// SchedulerProfileReference callback fires exactly when a ModelServer's
+// reference changes — not on unrelated updates of the same ModelServer.
+func TestSchedulerProfileReferenceEventsFireOnChangeOnly(t *testing.T) {
+	s := New().(*store)
+	events := make(chan types.NamespacedName, 8)
+	s.RegisterCallback("SchedulerProfileReference", func(data EventData) {
+		events <- data.SchedulerProfileKey
+	})
+	drain := func() int {
+		n := 0
+		for {
+			select {
+			case <-events:
+				n++
+			case <-time.After(50 * time.Millisecond):
+				return n
+			}
+		}
+	}
+
+	msName := types.NamespacedName{Namespace: "default", Name: "ms1"}
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms1", "p1"), nil)
+	assert.Equal(t, 1, drain(), "the first reference must fire one event")
+
+	// Same reference, unrelated spec churn: no event.
+	updated := newModelServerWithProfileRef("default", "ms1", "p1")
+	updated.Labels = map[string]string{"team": "llm"}
+	s.AddOrUpdateModelServer(updated, nil)
+	assert.Equal(t, 0, drain(), "an unchanged reference must not fire")
+
+	// Switching fires once for the lost profile and once for the new one.
+	s.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms1", "p2"), nil)
+	assert.Equal(t, 2, drain(), "a switch must notify both affected profiles")
+
+	// Deleting the ModelServer fires for the profile it referenced.
+	s.DeleteModelServer(msName)
+	assert.Equal(t, 1, drain(), "the delete must notify the lost reference")
 }

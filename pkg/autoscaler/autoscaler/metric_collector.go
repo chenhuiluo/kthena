@@ -20,9 +20,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,10 +35,10 @@ import (
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
-	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 
@@ -45,24 +47,28 @@ import (
 	"github.com/volcano-sh/kthena/pkg/autoscaler/datastructure"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/histogram"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/util"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
 	inferControllerUtils "github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
 // MetricCollector 负责从目标 Pod 采集伸缩指标，支持两条路径：
 //
 // 路径1 — Pod 直采（默认推荐，延迟 ~1s）：
-//   HTTP GET http://<podIP>:<port>/<uri>，解析 Prometheus text exposition format
-//   适合：队列深度、GPU Cache 利用率、TTFT、TPOT 等秒级 SLO 指标
-//   Kthena 可以完全不依赖外部 Prometheus，仅靠 Pod 直采完成所有伸缩决策
+//
+//	HTTP GET http://<podIP>:<port>/<uri>，解析 Prometheus text exposition format
+//	适合：队列深度、GPU Cache 利用率、TTFT、TPOT 等秒级 SLO 指标
+//	Kthena 可以完全不依赖外部 Prometheus，仅靠 Pod 直采完成所有伸缩决策
 //
 // 路径2 — Prometheus 中转（辅助，延迟 15-30s）：
-//   查询 Prometheus Server 的 instant query API，支持 PromQL 聚合
-//   适合：rate(), histogram_quantile() 等需要跨 Pod 聚合的指标
+//
+//	查询 Prometheus Server 的 instant query API，支持 PromQL 聚合
+//	适合：rate(), histogram_quantile() 等需要跨 Pod 聚合的指标
 //
 // 直方图处理：
-//   对 HISTOGRAM 类型指标，保存快照到 SnapshotSlidingWindow（60s 新鲜，300s 过期），
-//   计算 QuantileInDiff(95, current, past) 得到增量 P95 延迟。
-//   冷启动问题：新 Pod 第一次抓取无历史快照，增量桶计数全为 0，分位数返回 0。
+//
+//	对 HISTOGRAM 类型指标，保存快照到 SnapshotSlidingWindow（60s 新鲜，300s 过期），
+//	计算 QuantileInDiff(95, current, past) 得到增量 P95 延迟。
+//	冷启动问题：新 Pod 第一次抓取无历史快照，增量桶计数全为 0，分位数返回 0。
 type MetricCollector struct {
 	PastHistograms *datastructure.SnapshotSlidingWindow[map[string]HistogramInfo]
 	Target         *v1alpha1.Target
@@ -99,7 +105,10 @@ type Scope struct {
 	OwnedPolicyId types.UID
 }
 
+// Generations identifies the policy a scaler was built from. A policy that is
+// recreated restarts at generation 1 with a new UID.
 type Generations struct {
+	AutoscalePolicyUID        types.UID
 	AutoscalePolicyGeneration int64
 }
 
@@ -130,15 +139,18 @@ func (collector *MetricCollector) UpdateMetrics(
 	ctx context.Context,
 	podLister listerv1.PodLister,
 	targetMetricSources map[string]v1alpha1.MetricSource,
-) (unreadyInstancesCount int32, readyInstancesMetric algorithm.Metrics, externalMetrics algorithm.Metrics, err error) {
-	readyInstancesMetric = make(algorithm.Metrics)
+) (unreadyInstancesCountByMetric map[string]int32, readyInstancesMetrics map[string][]algorithm.Metrics, externalMetrics algorithm.Metrics, err error) {
+	// Results are keyed by metric. Each metric only sees the pods its own source
+	// selects, so a pod that was never asked for a metric is not counted as
+	// missing it, and an unready pod only counts for the metrics that select it.
+	unreadyInstancesCountByMetric = make(map[string]int32)
+	readyInstancesMetrics = make(map[string][]algorithm.Metrics)
 
 	pastHistograms, ok := collector.PastHistograms.GetLastUnfreshSnapshot()
 	if !ok {
 		pastHistograms = make(map[string]HistogramInfo)
 	}
 	currentHistograms := make(map[string]HistogramInfo)
-	unreadyPods := sets.New[string]()
 
 	// Group pod metrics by identical PodMetricSource (uri/port/selector) so we
 	// scrape each ready pod endpoint once per reconcile and extract every
@@ -156,15 +168,16 @@ func (collector *MetricCollector) UpdateMetrics(
 			klog.Warningf("collect pod metrics for target %s skipped because pod failed/restarted", collector.Target.TargetRef.Name)
 			continue
 		}
-		for podKey := range groupUnreadyPods {
-			unreadyPods.Insert(podKey)
+		groupMetrics := make([]algorithm.Metrics, 0, len(values))
+		for _, podKey := range slices.Sorted(maps.Keys(values)) {
+			groupMetrics = append(groupMetrics, values[podKey])
 		}
-		for policyKey, v := range values {
-			readyInstancesMetric[policyKey] = v
+		for _, spec := range g.specs {
+			readyInstancesMetrics[spec.policyKey] = groupMetrics
+			unreadyInstancesCountByMetric[spec.policyKey] = int32(len(groupUnreadyPods))
 		}
 	}
 
-	unreadyInstancesCount = int32(len(unreadyPods))
 	collector.PastHistograms.Append(currentHistograms)
 	return
 }
@@ -262,8 +275,7 @@ func (collector *MetricCollector) collectPodMetricsGroup(
 	specs []podMetricSpec,
 	pastHistograms map[string]HistogramInfo,
 	currentHistograms map[string]HistogramInfo,
-) (values map[string]float64, unreadyPods sets.Set[string], failed bool, err error) {
-	values = make(map[string]float64, len(specs))
+) (values map[string]algorithm.Metrics, unreadyPods sets.Set[string], failed bool, err error) {
 	pods, err := util.GetMetricPods(podLister, collector.Scope.Namespace, collector.Target, podSource)
 	if err != nil {
 		return nil, nil, false, err
@@ -280,13 +292,19 @@ func (collector *MetricCollector) collectPodMetricsGroup(
 	// Multiple policy keys may target the same scrape metric name.
 	wanted := groupPolicyKeysByScrapeName(specs)
 
+	values = make(map[string]algorithm.Metrics, len(pods))
 	for _, pod := range pods {
 		if !inferControllerUtils.IsPodRunningAndReady(pod) {
 			continue
 		}
-		if err = collector.collectPodMetrics(ctx, pod, podSource, wanted, values, pastHistograms, currentHistograms); err != nil {
-			return nil, nil, false, err
+		podValues := make(algorithm.Metrics, len(specs))
+		if scrapeErr := collector.collectPodMetrics(ctx, pod, podSource, wanted, podValues, pastHistograms, currentHistograms); scrapeErr != nil {
+			// Keep the ready pod as an entry with no values so the algorithm counts
+			// its metrics as missing, instead of dropping it or treating it as zero load.
+			klog.Warningf("collect metrics from pod %s failed: %v", metricPodKey(pod), scrapeErr)
+			podValues = make(algorithm.Metrics)
 		}
+		values[metricPodKey(pod)] = podValues
 	}
 	return
 }
@@ -299,7 +317,7 @@ func evaluatePodsReadiness(pods []*corev1.Pod) (unreadyPods sets.Set[string], fa
 		if !inferControllerUtils.IsPodRunningAndReady(pod) {
 			unreadyPods.Insert(metricPodKey(pod))
 		}
-		if util.IsPodFailed(pod) || inferControllerUtils.ContainerRestarted(pod) {
+		if util.IsPodFailed(pod) || inplace.UnexpectedRestart(pod) {
 			failed = true
 		}
 	}
@@ -361,7 +379,11 @@ func (collector *MetricCollector) collectPodMetrics(
 				return extractErr
 			}
 			if gotValue {
-				values[policyKey] += v
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					klog.V(4).Infof("Ignoring non-finite value %v for pod metric %s from %s", v, scrapeName, metricPodKey(pod))
+				} else {
+					values[policyKey] += v
+				}
 			}
 			if snapshot != nil {
 				currentHistogramMap[policyKey] = snapshot
@@ -518,12 +540,15 @@ func (collector *MetricCollector) fetchPrometheusMetric(ctx context.Context, src
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	result, warnings, err := api.Query(queryCtx, src.Query, time.Now())
+	result, warnings, infos, err := api.Query(queryCtx, src.Query, time.Now())
 	if err != nil {
 		return 0, err
 	}
 	for _, warning := range warnings {
 		klog.Warningf("prometheus query warning for %s: %s", collector.Target.TargetRef.Name, warning)
+	}
+	for _, info := range infos {
+		klog.V(4).Infof("prometheus query info for %s: %s", collector.Target.TargetRef.Name, info)
 	}
 
 	switch v := result.(type) {

@@ -18,8 +18,11 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -34,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
+	yamlv3 "sigs.k8s.io/yaml/goyaml.v3"
 )
 
 var (
@@ -65,10 +69,15 @@ customized with your specific values. This command will:
 3. Ask for confirmation
 4. Apply the resources to Kubernetes (unless --dry-run is specified)
 
+ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster remains supported during the deprecation period and will be removed no earlier than Kthena v1.5.
+
 Examples:
   kthena create manifest --template basic-inference --name my-model --image my-registry/model:v1.0
   kthena create manifest --template basic-inference --values-file values.yaml
   kthena create manifest --template basic-inference --name my-model --dry-run`,
+	Args: cobra.NoArgs,
 	RunE: runCreateManifest,
 }
 
@@ -94,7 +103,7 @@ func init() {
 
 func runCreateManifest(cmd *cobra.Command, args []string) error {
 	// Load template values
-	values, err := loadTemplateValues()
+	values, err := loadTemplateValues(cmd.Flags().Changed("namespace"))
 	if err != nil {
 		return fmt.Errorf("failed to load template values: %v", err)
 	}
@@ -103,6 +112,11 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 	renderedYAML, err := renderTemplate(templateName, values)
 	if err != nil {
 		return fmt.Errorf("failed to render template: %v", err)
+	}
+
+	resources, err := decodeManifest(renderedYAML)
+	if err != nil {
+		return err
 	}
 
 	// Show rendered YAML
@@ -117,16 +131,19 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 	}
 
 	// Ask for confirmation
-	if !askForConfirmation("Do you want to apply these resources to the cluster?") {
+	if !askForConfirmation(cmd.InOrStdin(), cmd.OutOrStdout(), "Do you want to apply these resources to the cluster?") {
 		fmt.Println("Aborted.")
 		return nil
 	}
 
 	// Apply resources to cluster
-	return applyResources(renderedYAML)
+	return applyResources(resources)
 }
 
-func loadTemplateValues() (map[string]interface{}, error) {
+// loadTemplateValues merges the values file, --set and --name. An explicit
+// -n/--namespace (namespaceSet) overrides both, like --name does; otherwise the
+// flag default is used only when no namespace was given.
+func loadTemplateValues(namespaceSet bool) (map[string]interface{}, error) {
 	values := make(map[string]interface{})
 
 	// Load from values file if specified
@@ -136,8 +153,11 @@ func loadTemplateValues() (map[string]interface{}, error) {
 			return nil, fmt.Errorf("failed to read values file: %v", err)
 		}
 
-		if err := yaml.Unmarshal(data, &values); err != nil {
-			return nil, fmt.Errorf("failed to parse values file: %v", err)
+		if err := decodeTemplateValues(data, &values); err != nil {
+			return nil, fmt.Errorf("failed to parse values file: %w", err)
+		}
+		if values == nil {
+			values = make(map[string]interface{})
 		}
 	}
 
@@ -151,12 +171,29 @@ func loadTemplateValues() (map[string]interface{}, error) {
 		values["name"] = name
 	}
 
-	// Set default namespace if not specified
-	if values["namespace"] == nil {
+	if namespaceSet || values["namespace"] == nil {
 		values["namespace"] = namespace
 	}
 
 	return values, nil
+}
+
+// decodeTemplateValues checks the stream before using the existing Helm values conversion.
+func decodeTemplateValues(data []byte, values *map[string]interface{}) error {
+	decoder := yamlv3.NewDecoder(bytes.NewReader(data))
+	for document := 1; ; document++ {
+		var node yamlv3.Node
+		err := decoder.Decode(&node)
+		if errors.Is(err, io.EOF) {
+			return yaml.Unmarshal(data, values)
+		}
+		if err != nil {
+			return fmt.Errorf("document %d: %w", document, err)
+		}
+		if document > 1 && node.Content[0].ShortTag() != "!!null" {
+			return fmt.Errorf("document %d: values file must contain a single YAML mapping", document)
+		}
+	}
 }
 
 func renderTemplate(templateName string, values map[string]interface{}) (string, error) {
@@ -211,11 +248,11 @@ func renderTemplate(templateName string, values map[string]interface{}) (string,
 	return renderedContent, nil
 }
 
-func askForConfirmation(question string) bool {
-	fmt.Printf("%s [y/N]: ", question)
-	reader := bufio.NewReader(os.Stdin)
+func askForConfirmation(input io.Reader, output io.Writer, question string) bool {
+	fmt.Fprintf(output, "%s [y/N]: ", question)
+	reader := bufio.NewReader(input)
 	response, err := reader.ReadString('\n')
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false
 	}
 
@@ -223,7 +260,25 @@ func askForConfirmation(question string) bool {
 	return response == "y" || response == "yes"
 }
 
-func applyResources(yamlContent string) error {
+func decodeManifest(yamlContent string) ([]*unstructured.Unstructured, error) {
+	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(yamlContent), 1024)
+	var resources []*unstructured.Unstructured
+	for document := 1; ; document++ {
+		var rawObj map[string]interface{}
+		err := decoder.Decode(&rawObj)
+		if errors.Is(err, io.EOF) {
+			return resources, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode rendered YAML document %d: %w", document, err)
+		}
+		if rawObj != nil {
+			resources = append(resources, &unstructured.Unstructured{Object: rawObj})
+		}
+	}
+}
+
+func applyResources(resources []*unstructured.Unstructured) error {
 	// Load kubeconfig with kubectl's precedence: KUBECONFIG first, then ~/.kube/config.
 	config, err := newKubeConfig().ClientConfig()
 	if err != nil {
@@ -238,24 +293,7 @@ func applyResources(yamlContent string) error {
 
 	ctx := context.Background()
 
-	// Parse YAML documents
-	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(yamlContent), 1024)
-
-	for {
-		var rawObj map[string]interface{}
-		if err := decoder.Decode(&rawObj); err != nil {
-			if err.Error() == "EOF" {
-				break
-			}
-			return fmt.Errorf("failed to decode YAML: %v", err)
-		}
-
-		if rawObj == nil {
-			continue
-		}
-
-		obj := &unstructured.Unstructured{Object: rawObj}
-
+	for _, obj := range resources {
 		// Get resource info
 		gvk := obj.GetObjectKind().GroupVersionKind()
 		resourceName := obj.GetName()

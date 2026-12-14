@@ -63,6 +63,7 @@ var getTemplatesCmd = &cobra.Command{
 
 Templates are predefined combinations of kthena resources that can be
 customized with your specific values.`,
+	Args: cobra.NoArgs,
 	RunE: runGetTemplates,
 }
 
@@ -95,6 +96,7 @@ var getModelServingsCmd = &cobra.Command{
 	Aliases: []string{"ms", "model-serving"},
 	Short:   "List model serving workloads",
 	Long:    `List ModelServing resources in the cluster.`,
+	Args:    cobra.NoArgs,
 	RunE:    runGetModelServings,
 }
 
@@ -104,6 +106,7 @@ var getAutoscalingPoliciesCmd = &cobra.Command{
 	Aliases: []string{"asp", "autoscaling-policy"},
 	Short:   "List autoscaling policies",
 	Long:    `List AutoscalingPolicy resources in the cluster.`,
+	Args:    cobra.NoArgs,
 	RunE:    runGetAutoscalingPolicies,
 }
 
@@ -456,6 +459,7 @@ var getModelRoutesCmd = &cobra.Command{
 	Aliases: []string{"mroute", "model-route"},
 	Short:   "List model routes",
 	Long:    `List ModelRoute resources in the cluster.`,
+	Args:    cobra.NoArgs,
 	RunE:    runGetModelRoutes,
 }
 
@@ -464,6 +468,7 @@ var getModelServersCmd = &cobra.Command{
 	Aliases: []string{"mserver", "model-server"},
 	Short:   "List model servers",
 	Long:    `List ModelServer resources in the cluster.`,
+	Args:    cobra.NoArgs,
 	RunE:    runGetModelServers,
 }
 

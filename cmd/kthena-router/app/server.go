@@ -26,6 +26,7 @@ import (
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/filesource"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
 )
 
@@ -63,6 +64,17 @@ const defaultDrainTimeout = 5 * time.Minute
 
 // Server 是 kthena-router 的 HTTP 服务器结构体
 // 封装了路由处理核心 + 数据存储 + K8s 控制器 + 监听器管理 + 全部运行配置
+//
+// Configuration sources the router can read ModelRoute, ModelServer and
+// ExternalModelProvider objects from.
+const (
+	// ConfigSourceKubernetes watches the Kubernetes API server.
+	ConfigSourceKubernetes = "kubernetes"
+	// ConfigSourceFile reads manifests from a local directory, allowing the
+	// router to run without an API server.
+	ConfigSourceFile = "file"
+)
+
 type Server struct {
 	// store 是核心数据存储,保存路由表/ModelServer/Pod列表/限流状态/指标缓存
 	// 在 Run() 中创建,在 Controller 和 Router 之间共享
@@ -96,10 +108,26 @@ type Server struct {
 	KubeAPIQPS float32
 	// KubeAPIBurst K8s API 客户端的 Burst 突发上限 (0 = 使用 client-go 默认值 10)
 	KubeAPIBurst int
+	// ConfigSource selects where ModelRoute, ModelServer and
+	// ExternalModelProvider objects are read from. Defaults to
+	// ConfigSourceKubernetes.
+	ConfigSource string
+	// ConfigDir holds the manifests when ConfigSource is ConfigSourceFile.
+	ConfigDir string
+	// ConfigSyncPeriod is how often ConfigDir is re-read.
+	ConfigSyncPeriod time.Duration
+	// RouterConfigFile is the scheduler and authentication configuration. It
+	// defaults to DefaultRouterConfigFile.
+	RouterConfigFile string
 	// drainTimeout 是 HTTP Server 优雅关机的超时时间
 	// 不是 DataStore 的状态,而是 HTTP Server 层面的配置
 	// 从 DRAIN_TIMEOUT 环境变量解析,默认 5 分钟
 	drainTimeout time.Duration
+	// listeners tracks the inference listeners so Run can wait for them to drain.
+	listeners drainGroup
+	// requests tracks the requests the inference listeners serve, so Run can
+	// wait for their handlers to return once the listeners have stopped.
+	requests drainGroup
 }
 
 // NewServer 创建 Server 实例,保存配置参数
@@ -128,6 +156,7 @@ func NewServer(port string, enableTLS bool, cert, key string, enableGatewayAPI b
 		ExposeMetricsOnRouterPort:          exposeMetricsOnRouterPort,
 		KubeAPIQPS:                         kubeAPIQPS,
 		KubeAPIBurst:                       kubeAPIBurst,
+		ConfigSource:                       ConfigSourceKubernetes,
 		drainTimeout:                       parseDrainTimeout(), // 从环境变量解析,立即确定
 	}
 }
@@ -184,12 +213,18 @@ func (s *Server) Run(ctx context.Context) {
 	//   - ModelRoute 回调: 限流配置变更 → 更新令牌桶
 	//   - Pod 变更回调: 更新分词器 (tokenizer)
 	// 如果先启动 Controller,回调还未注册,第一批事件会丢失
-	r := NewRouter(store, transportRegistry)
+	// must be run before the controller, because it will register callbacks
+	r := NewRouter(store, s.RouterConfigFile, transportRegistry)
 
 	// ===== 第 4 步: 启动所有 Controller =====
 	// startControllers() 创建 K8s 客户端 + Informer + Controller 工作循环
 	// 返回聚合控制器,后续通过 HasSynced() 判断缓存是否就绪
-	s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry)
+	// start the configured resource source
+	if s.ConfigSource == ConfigSourceFile {
+		s.controllers = s.startFileSource(store, transportRegistry, ctx.Done())
+	} else {
+		s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry)
+	}
 
 	// ===== 第 5 步: 等待所有 Informer 缓存同步完成 =====
 	// 必须等待!否则后续 Schedule/Proxy 可能找不到 Pod/ModelServer,导致 404 错误
@@ -199,16 +234,23 @@ func (s *Server) Run(ctx context.Context) {
 		klog.Fatalf("Failed to sync controllers")
 	}
 	klog.Infof("Controllers have synced, starting store periodic update loop")
-
 	// ===== 第 6 步: 启动 DataStore 周期更新循环 =====
 	// store.Run() 启动后台 goroutine,定期刷新内部状态
 	// (如清理过期的 token 追踪记录、更新指标缓存等)
-	store.Run(ctx)
+	// The store's loops, such as the dispatch of the fairness and session-boost
+	// queues, run until Run returns, so that requests still queued at shutdown
+	// are admitted while the listeners drain.
+	storeCtx, stopStore := context.WithCancel(context.Background())
+	defer stopStore()
+	store.Run(storeCtx)
+	// start the batch API before the listeners, so the first request already finds it
+	batchDone := s.startBatch(ctx, r)
 
 	// ===== 第 7 步: 启动 HTTP 监听 =====
 	// startRouter() 根据 --enable-gateway-api 选择:
 	//   - false: 启动默认 HTTP Server (单端口,带 /healthz /readyz /metrics)
 	//   - true:  启动 ListenerManager,按 Gateway CRD 动态管理多端口监听
+	// start router
 	s.startRouter(ctx, r, store)
 
 	// ===== 第 8 步: 阻塞等待关机信号 =====
@@ -217,14 +259,51 @@ func (s *Server) Run(ctx context.Context) {
 	klog.Info("Router server started, waiting for shutdown signal...")
 	<-ctx.Done()
 	klog.Info("Router server shutting down...")
+	s.shutdown()
+	// The batch worker stopped with ctx; its hand-back to the queue still needs Redis and the store's loops, which run until Run returns.
+	waitForBatch(batchDone, batchShutdownWait)
+}
+
+// shutdown returns once the inference listeners have drained, or have been
+// force-closed at the drain timeout, and every request handler has returned.
+// main() exits as soon as Run returns.
+func (s *Server) shutdown() {
+	// A listener has drained once its connections are closed, which happens
+	// only after their responses have been completely written.
+	s.listeners.closeAndWait()
+	// http.Server.Close does not wait for handlers to return. Handlers of
+	// connections force-closed at the drain timeout still run their cleanup,
+	// such as releasing the pod's on-flight count in Redis.
+	s.requests.closeAndWait()
+	klog.Info("Router server stopped")
 }
 
 // HasSynced 判断 Server 是否已完成初始化同步
 // 两个条件必须同时满足:
-//   1. controllers.HasSynced() — 所有 K8s Informer 的本地缓存已同步
-//   2. store.HasSynced() — DataStore 内部周期更新循环已完成至少一次
+//  1. controllers.HasSynced() — 所有 K8s Informer 的本地缓存已同步
+//  2. store.HasSynced() — DataStore 内部周期更新循环已完成至少一次
+//
 // 该方法被 startListener 中的 /readyz 端点使用,只有 HasSynced()=true 时
 // 才会返回 200 OK,否则返回 503 Service Unavailable
 func (s *Server) HasSynced() bool {
 	return s.controllers.HasSynced() && s.store.HasSynced()
+}
+
+// startFileSource loads resources from ConfigDir and keeps the store in sync
+// with it, replacing the API server backed controllers.
+func (s *Server) startFileSource(store datastore.Store, transportRegistry *common.TransportRegistry, stop <-chan struct{}) Controller {
+	source, err := filesource.NewSource(s.ConfigDir, s.ConfigSyncPeriod, store, transportRegistry)
+	if err != nil {
+		klog.Fatalf("Failed to create file resource source: %v", err)
+	}
+	klog.Infof("Reading resources from directory %s", s.ConfigDir)
+	go func() {
+		if err := source.Run(stop); err != nil {
+			klog.Fatalf("Error running file resource source: %v", err)
+		}
+	}()
+	if !cache.WaitForCacheSync(stop, source.HasSynced) {
+		klog.Fatalf("Failed to load resources from %s", s.ConfigDir)
+	}
+	return source
 }

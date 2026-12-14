@@ -108,17 +108,19 @@ func (meta *OptimizerMeta) RestoreReplicasOfEachBackend(replicas int32) map[stri
 
 // NewOptimizerMeta 构建 OptimizerMeta，核心是生成 ScalingOrder（ReplicaBlock 排序列表）。
 // 指数分块算法（CostExpansionRatePercent ≠ 100 时）：
-//   初始 packageLen=1.0
-//   循环：currentLen = min(剩余可伸缩, max(int32(packageLen), 1))
-//         创建 Block{name, index, currentLen, cost*currentLen}
-//         剩余 -= currentLen
-//         packageLen *= CostExpansionRatePercent / 100
-//   这产生了 1,2,4,8... 的指数分块（rate=200时）
+//
+//	初始 packageLen=1.0
+//	循环：currentLen = min(剩余可伸缩, max(int32(packageLen), 1))
+//	      创建 Block{name, index, currentLen, cost*currentLen}
+//	      剩余 -= currentLen
+//	      packageLen *= CostExpansionRatePercent / 100
+//	这产生了 1,2,4,8... 的指数分块（rate=200时）
 //
 // 为什么要指数分块而不是均匀分块？
-//   因为成本是按 Block 累积的。一个大小为 8 的 Block 成本=8*cost，而两个大小为 4 的 Block
-//   总成本也是 8*cost，但排序后可以更灵活地与其他后端的 Block 交叉排列。
-//   指数分块让小的 Block（1-2个副本）排在前面，可以更精细地按成本递增分配。
+//
+//	因为成本是按 Block 累积的。一个大小为 8 的 Block 成本=8*cost，而两个大小为 4 的 Block
+//	总成本也是 8*cost，但排序后可以更灵活地与其他后端的 Block 交叉排列。
+//	指数分块让小的 Block（1-2个副本）排在前面，可以更精细地按成本递增分配。
 func NewOptimizerMeta(policy *workload.AutoscalingPolicy) *OptimizerMeta {
 	if policy.Spec.HeterogeneousTarget == nil {
 		klog.Warningf("OptimizerConfig not configured in policy: %s", policy.Name)
@@ -191,13 +193,15 @@ func NewOptimizer(autoscalePolicy *workload.AutoscalingPolicy) *Optimizer {
 		Collectors: collectors,
 		Status:     NewStatus(&autoscalePolicy.Spec.Behavior),
 		Generations: Generations{
+			AutoscalePolicyUID:        autoscalePolicy.UID,
 			AutoscalePolicyGeneration: autoscalePolicy.Generation,
 		},
 	}
 }
 
 func (optimizer *Optimizer) NeedUpdate(policy *workload.AutoscalingPolicy) bool {
-	return optimizer.Generations.AutoscalePolicyGeneration != policy.Generation
+	return optimizer.AutoscalePolicyUID != policy.UID ||
+		optimizer.AutoscalePolicyGeneration != policy.Generation
 }
 
 // Optimize 是 Heterogeneous 路径的核心方法。与 Scale() 类似的两阶段流程，但操作的是所有后端的聚合值：
@@ -208,8 +212,9 @@ func (optimizer *Optimizer) NeedUpdate(policy *workload.AutoscalingPolicy) bool 
 //   - 外部指标直接求和（TODO: 对 GPU 利用率等比率型指标语义错误，见缺陷 #7）
 //
 // 步骤2：推荐算法——在聚合总量上计算推荐值
-//   MinInstances/MaxInstances 是所有后端的 min/max 之和
-//   推荐值代表"所有后端加起来总共需要多少副本"
+//
+//	MinInstances/MaxInstances 是所有后端的 min/max 之和
+//	推荐值代表"所有后端加起来总共需要多少副本"
 //
 // 步骤3：恐慌检查——与 Scale() 相同的阈值逻辑，但 current 是聚合总量
 //
@@ -217,9 +222,8 @@ func (optimizer *Optimizer) NeedUpdate(policy *workload.AutoscalingPolicy) bool 
 //
 // 步骤5：RestoreReplicasOfEachBackend——将聚合修正值按成本优先级分配到各后端
 func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCounts map[string]int32) (map[string]int32, error) {
-	size := len(optimizer.Meta.Config.Params)
-	unreadyInstancesCount := int32(0)
-	readyInstancesMetrics := make([]algorithm.Metrics, 0, size)
+	unreadyInstancesCountByMetric := make(map[string]int32)
+	readyInstancesMetrics := make(map[string][]algorithm.Metrics)
 	// externalSamples accumulates per-backend (value, replicas) pairs for each
 	// external metric so that the correct aggregation can be applied afterwards.
 	externalSamples := make(map[string][]backendExternalSample)
@@ -235,13 +239,17 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 
 		backendReplicas := currentInstancesCounts[targetKey]
 		instancesCountSum += backendReplicas
-		currentUnreadyInstancesCount, currentReadyInstancesMetrics, currentExternalMetrics, err := collector.UpdateMetrics(ctx, podLister, param.Target.MetricSources)
+		currentUnreadyInstancesCountByMetric, currentReadyInstancesMetrics, currentExternalMetrics, err := collector.UpdateMetrics(ctx, podLister, param.Target.MetricSources)
 		if err != nil {
 			klog.Warningf("update metrics error: %v", err)
 			continue
 		}
-		unreadyInstancesCount += currentUnreadyInstancesCount
-		readyInstancesMetrics = append(readyInstancesMetrics, currentReadyInstancesMetrics)
+		for metricName, count := range currentUnreadyInstancesCountByMetric {
+			unreadyInstancesCountByMetric[metricName] += count
+		}
+		for metricName, metrics := range currentReadyInstancesMetrics {
+			readyInstancesMetrics[metricName] = append(readyInstancesMetrics[metricName], metrics...)
+		}
 		for metricName, metricValue := range currentExternalMetrics {
 			externalSamples[metricName] = append(externalSamples[metricName], backendExternalSample{
 				value:    metricValue,
@@ -257,16 +265,17 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	for name, samples := range externalSamples {
 		externalMetrics[name] = aggregateExternalSamples(name, samples)
 	}
+	optimizer.Status.RecordInitialRecommendation(instancesCountSum)
 	// Get recommended replicas of all model serving instances
 	instancesAlgorithm := algorithm.RecommendedInstancesAlgorithm{
-		MinInstances:          optimizer.Meta.MinReplicas,
-		MaxInstances:          optimizer.Meta.MaxReplicas,
-		CurrentInstancesCount: instancesCountSum,
-		Tolerance:             float64(autoscalePolicy.Spec.TolerancePercent) * 0.01,
-		MetricTargets:         optimizer.Meta.MetricTargets,
-		UnreadyInstancesCount: unreadyInstancesCount,
-		ReadyInstancesMetrics: readyInstancesMetrics,
-		ExternalMetrics:       externalMetrics,
+		MinInstances:                  optimizer.Meta.MinReplicas,
+		MaxInstances:                  optimizer.Meta.MaxReplicas,
+		CurrentInstancesCount:         instancesCountSum,
+		Tolerance:                     float64(autoscalePolicy.Spec.TolerancePercent) * 0.01,
+		MetricTargets:                 optimizer.Meta.MetricTargets,
+		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
+		ReadyInstancesMetrics:         readyInstancesMetrics,
+		ExternalMetrics:               externalMetrics,
 	}
 	recommendedInstances, skip := instancesAlgorithm.GetRecommendedInstances()
 	if skip {

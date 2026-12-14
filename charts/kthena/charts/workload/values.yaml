@@ -6,6 +6,13 @@ controllerManager:
       certSecretName: kthena-controller-manager-webhook-certs
       # serviceName is the service name used for certificate DNS names
       serviceName: kthena-controller-manager-webhook
+  evictionWebhook:
+    # enabled controls the pods/eviction protection webhook. It is disabled by default
+    # because it adds admission latency to node drain workflows.
+    enabled: false
+    failurePolicy: Fail
+    timeoutSeconds: 5
+    trackerTTLSeconds: 60
   # replicas is the number of instances to run.
   replicas: 1
   image:
@@ -39,6 +46,10 @@ controllerManager:
   # Smaller values react faster to traffic spikes but increase API server load.
   # If 0 or not specified, uses the binary default (15).
   autoscalingSyncPeriodSeconds: 0
+  # modelExpressServerAddress is the host:port of the ModelExpress server. It is injected
+  # as MX_SERVER_ADDRESS into the engine containers of ModelServings that enable
+  # spec.bootstrapAccelerateStrategy. If empty, the variable is not injected.
+  modelExpressServerAddress: ""
   # downloaderImage is the container image used for downloading models.
   downloaderImage:
     repository: ghcr.io/volcano-sh/downloader
@@ -54,4 +65,5 @@ controllerManager:
     accessKey: ""
     # secretKey is the secret key for the downloader.
     secretKey: ""
-
+  ## Tolerations for Controller Manager pods.
+  tolerations: []

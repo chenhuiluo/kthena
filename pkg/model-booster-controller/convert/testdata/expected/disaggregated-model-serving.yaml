@@ -17,6 +17,9 @@ metadata:
       name: ds-r1-qwen-7b-pd
       uid: randomUID
 spec:
+  plugins:
+    - name: headless-service
+      type: BuiltIn
   replicas: 1
   schedulerName: "volcano"
   template:
@@ -207,9 +210,6 @@ spec:
         name: prefill
         replicas: 1
         workerReplicas: 0
-        workerTemplate:
-          spec:
-            containers: []
       - entryTemplate:
           metadata:
             labels:
@@ -398,8 +398,5 @@ spec:
         name: decode
         replicas: 1
         workerReplicas: 0
-        workerTemplate:
-          spec:
-            containers: []
 status:
   availableReplicas: 0

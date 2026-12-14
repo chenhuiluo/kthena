@@ -19,12 +19,14 @@ package datastore
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"net/http"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,11 +35,11 @@ import (
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
-	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -158,16 +160,34 @@ const (
 
 // EventData contains information about the event that triggered the callback
 type EventData struct {
-	EventType EventType
-	Pod       types.NamespacedName
-	Gateway   types.NamespacedName
+	EventType   EventType
+	Pod         types.NamespacedName
+	ModelServer types.NamespacedName
+	Gateway     types.NamespacedName
 
 	ModelName  string
 	ModelRoute *aiv1alpha1.ModelRoute
+
+	SchedulerProfileKey types.NamespacedName
+}
+
+// schedulerProfileInfo stores a profile and the ModelServers that reference it.
+// Keep references even when the profile is absent so a later profile add can
+// build the chain for existing ModelServers.
+type schedulerProfileInfo struct {
+	profile      *aiv1alpha1.SchedulerProfile
+	modelServers sets.Set[types.NamespacedName]
 }
 
 // CallbackFunc is the type of function that can be registered as a callback
 type CallbackFunc func(data EventData)
+
+// callbackEntry pairs a registered callback with an id, so it can be
+// unregistered (Go function values are not comparable).
+type callbackEntry struct {
+	id uint64
+	fn CallbackFunc
+}
 
 // PodRuntimeInspector fetches runtime metrics and loaded models for a pod.
 type PodRuntimeInspector interface {
@@ -212,7 +232,24 @@ type Store interface {
 	DeleteModelServer(name types.NamespacedName) error
 	// Get modelServer
 	GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelServer
+	// Add or update a SchedulerProfile and trigger SchedulerProfile callbacks.
+	AddOrUpdateSchedulerProfile(profile *aiv1alpha1.SchedulerProfile)
+	// Delete a SchedulerProfile and trigger SchedulerProfile callbacks.
+	DeleteSchedulerProfile(name types.NamespacedName)
+	// Get a SchedulerProfile, or nil when absent.
+	GetSchedulerProfile(name types.NamespacedName) *aiv1alpha1.SchedulerProfile
+	// GetAllSchedulerProfiles returns all SchedulerProfiles.
+	GetAllSchedulerProfiles() map[types.NamespacedName]*aiv1alpha1.SchedulerProfile
+	// GetModelServerCountForSchedulerProfile returns the number of ModelServers
+	// that currently reference the SchedulerProfile.
+	GetModelServerCountForSchedulerProfile(name types.NamespacedName) int
+	// GetModelServersForSchedulerProfile returns the ModelServers that
+	// currently reference the SchedulerProfile. Callers must not mutate the
+	// returned slice.
+	GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName
 	GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, error)
+	// GetSchedulablePodsByModelServer returns pods eligible for traffic routing (excludes draining).
+	GetSchedulablePodsByModelServer(name types.NamespacedName) ([]*PodInfo, error)
 
 	// Refresh Store and ModelServer when add a new pod or update a pod
 	AddOrUpdatePod(pod *corev1.Pod, modelServer []*aiv1alpha1.ModelServer) error
@@ -222,7 +259,10 @@ type Store interface {
 	DeletePod(podName types.NamespacedName) error
 
 	// New methods for routing functionality
-	MatchModelTarget(modelName string, request *http.Request, gatewayKey string) (ModelTarget, bool, *aiv1alpha1.ModelRoute, error)
+	// MatchModelTarget matches a ModelRoute and selects a destination by rule
+	// weights. The matched rule is returned alongside the route, or nil when no
+	// ModelRoute matched.
+	MatchModelTarget(modelName string, request *http.Request, gatewayKey string) (ModelTarget, bool, *aiv1alpha1.ModelRoute, *aiv1alpha1.Rule, error)
 
 	// Model routing methods
 	AddOrUpdateModelRoute(mr *aiv1alpha1.ModelRoute) error
@@ -242,7 +282,7 @@ type Store interface {
 	GetPrefillPodsForDecodeGroup(modelServerName types.NamespacedName, decodePodName types.NamespacedName) ([]*PodInfo, error)
 
 	// New methods for callback management
-	RegisterCallback(kind string, callback CallbackFunc)
+	RegisterCallback(kind string, callback CallbackFunc) (unregister func())
 	// Run to update pod info periodically
 	Run(context.Context)
 
@@ -340,6 +380,8 @@ type PodInfo struct {
 	TimePerOutputToken *dto.Histogram
 	TPOT               float64
 	TTFT               float64
+	// histogramSeries keeps the per-series histograms of the last query, keyed by the engine's series key.
+	histogramSeries map[string]*dto.Histogram
 
 	// onFlightRequestNum tracks requests actively in-flight from the router to this pod.
 	// Updated atomically with zero delay — not subject to the ~1 s engine-metrics poll lag.
@@ -386,7 +428,14 @@ type ModelTarget struct {
 }
 
 type store struct {
-	modelServer            sync.Map // map[types.NamespacedName]*modelServer
+	modelServer sync.Map // map[types.NamespacedName]*modelServer
+
+	// schedulerProfilesMu guards profiles and their reverse ModelServer index.
+	// Lock order: modelServerObj.mutex → schedulerProfilesMu, never the
+	// reverse.
+	schedulerProfilesMu sync.RWMutex
+	schedulerProfiles   map[types.NamespacedName]*schedulerProfileInfo
+
 	externalModelProviders sync.Map // map[types.NamespacedName]*aiv1alpha1.ExternalModelProvider
 	pods                   sync.Map // map[types.NamespacedName]*PodInfo
 	secrets                sync.Map // map[types.NamespacedName]*corev1.Secret
@@ -422,8 +471,9 @@ type store struct {
 	httpRoutes     map[string]*gatewayv1.HTTPRoute // key: namespace/name, value: *gatewayv1.HTTPRoute
 	gatewayRoutes  map[string]sets.Set[string]     // key: gateway key (namespace/name), value: set of HTTPRoute keys
 	// New fields for callback management
-	callbacksMu sync.RWMutex
-	callbacks   map[string][]CallbackFunc
+	callbacksMu    sync.RWMutex
+	callbacks      map[string][]callbackEntry
+	nextCallbackID atomic.Uint64
 
 	// initialSynced is used to indicate whether all the resources has been processed and storred into this store.
 	initialSynced *atomic.Bool
@@ -439,6 +489,7 @@ type store struct {
 func New(opts ...Option) Store {
 	s := &store{
 		modelServer:         sync.Map{},
+		schedulerProfiles:   make(map[types.NamespacedName]*schedulerProfileInfo),
 		pods:                sync.Map{},
 		routeInfo:           make(map[string]*modelRouteInfo),
 		routes:              make(map[string][]*aiv1alpha1.ModelRoute),
@@ -448,7 +499,7 @@ func New(opts ...Option) Store {
 		inferencePools:      make(map[string]*inferencev1.InferencePool),
 		httpRoutes:          make(map[string]*gatewayv1.HTTPRoute),
 		gatewayRoutes:       make(map[string]sets.Set[string]),
-		callbacks:           make(map[string][]CallbackFunc),
+		callbacks:           make(map[string][]callbackEntry),
 		initialSynced:       &atomic.Bool{},
 		requestWaitingQueue: sync.Map{},
 		// Create token tracker with environment-based configuration
@@ -628,8 +679,12 @@ func (s *store) Run(ctx context.Context) {
 					go func(pod *PodInfo) {
 						defer wg.Done()
 						defer func() { <-sem }()
-						s.updatePodMetrics(pod)
-						s.updatePodModels(pod)
+						if s.updatePodMetrics(pod) {
+							s.recheckSessionBoostQueues()
+						}
+						if s.updatePodModels(pod) {
+							s.recheckSessionBoostQueues()
+						}
 					}(p)
 				}
 				return true
@@ -741,60 +796,104 @@ func (s *store) Enqueue(req *Request) error {
 	return nil
 }
 
+// sessionBoostBackendPods returns the pods the session-boost queue of modelName
+// can dispatch to: the pods of the ModelServers targeted by the ModelRoutes
+// registered for modelName. The queue is keyed by the requested model name,
+// which is the ModelRoute's model name (or one of its LoRA adapters) and may
+// differ from the model name the backend engine serves, so the backends are
+// resolved through the routes rather than by the models each pod reports.
+//
+// The queue is shared by all requests for modelName, so rules whose match
+// depends on the request (headers, URI) are all included. Targets that routing
+// never selects for modelName are excluded: rules whose body model match names
+// another model, rules with invalid target weights and zero-weight targets.
+// For LoRA adapters, only pods that have loaded the adapter are returned, as
+// the lora-affinity filter does for scheduling.
+func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
+	servers := sets.New[types.NamespacedName]()
+	s.routeMutex.RLock()
+	// Same lookup order as matchModelRoute: model name first, then LoRA adapter.
+	routes, ok := s.routes[modelName]
+	isLora := !ok
+	if isLora {
+		routes = s.loraRoutes[modelName]
+	}
+	for _, mr := range routes {
+		for _, rule := range mr.Spec.Rules {
+			if rule == nil {
+				continue
+			}
+			if match := rule.ModelMatch; match != nil && match.Body != nil && match.Body.Model != nil && *match.Body.Model != modelName {
+				continue
+			}
+			weights, err := toWeightedSlice(rule.TargetModels)
+			if err != nil {
+				continue
+			}
+			for i, target := range rule.TargetModels {
+				if weights[i] > 0 && target.ModelServerName != "" {
+					servers.Insert(types.NamespacedName{Namespace: mr.Namespace, Name: target.ModelServerName})
+				}
+			}
+		}
+	}
+	s.routeMutex.RUnlock()
+
+	podNames := sets.New[types.NamespacedName]()
+	for name := range servers {
+		if value, ok := s.modelServer.Load(name); ok {
+			podNames.Insert(value.(*modelServer).getPods()...)
+		}
+	}
+	pods := make([]*PodInfo, 0, podNames.Len())
+	for name := range podNames {
+		value, ok := s.pods.Load(name)
+		if !ok {
+			continue
+		}
+		podInfo := value.(*PodInfo)
+		if isLora && !podInfo.Contains(modelName) {
+			continue
+		}
+		pods = append(pods, podInfo)
+	}
+	return pods
+}
+
 // makeBackendWaitingChecker returns a BackendWaitingChecker function that checks
-// whether any backend pod serving the given model has an empty waiting queue
+// whether any backend pod of the given model has an empty waiting queue
 // (RequestWaitingNum == 0). Returns true when at least one such pod has capacity,
 // allowing the session boost queue to dequeue a request.
 func (s *store) makeBackendWaitingChecker(modelName string) BackendWaitingChecker {
 	return func() bool {
+		pods := s.sessionBoostBackendPods(modelName)
+		// If no pods are registered yet, allow dequeue to avoid deadlock
+		if len(pods) == 0 {
+			return true
+		}
 		hasCapacity := false
-		podCount := 0
 		var totalWaiting float64
-		s.pods.Range(func(key, value any) bool {
-			podInfo, ok := value.(*PodInfo)
-			if !ok || podInfo == nil {
-				return true
-			}
-			if !podInfo.Contains(modelName) {
-				return true
-			}
-			podCount++
+		for _, podInfo := range pods {
 			waitingNum := podInfo.GetRequestWaitingNum()
 			totalWaiting += waitingNum
 			if waitingNum == 0 {
 				hasCapacity = true
-				return false // stop iterating, found a pod with capacity
+				break
 			}
-			return true
-		})
-		// If no pods are registered yet, allow dequeue to avoid deadlock
-		if podCount == 0 {
-			return true
 		}
 		if !hasCapacity {
-			klog.Infof("[BackendWaitingChecker] model %s: all %d pods busy, totalWaiting=%.0f", modelName, podCount, totalWaiting)
+			klog.Infof("[BackendWaitingChecker] model %s: all %d pods busy, totalWaiting=%.0f", modelName, len(pods), totalWaiting)
 		}
 		return hasCapacity
 	}
 }
 
 // makeBackendPodCounter returns a PodCounter that counts how many backend pods
-// serve the given model. Session-boost mode uses it to scale the total inflight
-// limit (InflightPerPod * podCount).
+// the given model is routed to. Session-boost mode uses it to scale the total
+// inflight limit (InflightPerPod * podCount).
 func (s *store) makeBackendPodCounter(modelName string) PodCounter {
 	return func() int {
-		podCount := 0
-		s.pods.Range(func(key, value any) bool {
-			podInfo, ok := value.(*PodInfo)
-			if !ok || podInfo == nil {
-				return true
-			}
-			if podInfo.Contains(modelName) {
-				podCount++
-			}
-			return true
-		})
-		return podCount
+		return len(s.sessionBoostBackendPods(modelName))
 	}
 }
 
@@ -818,6 +917,22 @@ func (s *store) GetSessionIDHeader() string {
 		return ""
 	}
 	return s.fairnessQueueConfig.SessionIDHeader
+}
+
+// recheckSessionBoostQueues asks every session-boost queue that still holds
+// requests to re-evaluate admission against the metrics just scraped. All queues
+// are visited because queues are keyed by the requested model name, which need
+// not match the model name the backend pods serve.
+func (s *store) recheckSessionBoostQueues() {
+	if !s.fairnessQueueConfig.SessionBoostEnabled {
+		return
+	}
+	s.requestWaitingQueue.Range(func(_, value any) bool {
+		if queue, ok := value.(*RequestPriorityQueue); ok && queue != nil {
+			queue.RecheckBackpressure()
+		}
+		return true
+	})
 }
 
 func (s *store) GetRequestWaitingQueueStats() []QueueStat {
@@ -896,21 +1011,37 @@ func (s *store) DecrPodOnFlightRequests(podName types.NamespacedName) {
 func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set[types.NamespacedName]) error {
 	name := utils.GetNamespaceName(ms)
 	var modelServerObj *modelServer
+	created := false
 	if value, ok := s.modelServer.Load(name); !ok {
+		created = true
 		modelServerObj = newModelServer(ms)
 		// New object — no concurrent access yet, safe to write without lock
-		if len(pods) != 0 {
+		if pods != nil {
 			modelServerObj.pods = pods
 		}
+		// Pods handled before this ModelServer was added are already in s.pods
+		// but were never categorized. The lock is uncontended here; it is taken
+		// because categorizePodForPDGroupLocked requires it.
+		modelServerObj.mutex.Lock()
+		for podName := range modelServerObj.pods {
+			if value, ok := s.pods.Load(podName); ok {
+				modelServerObj.categorizePodForPDGroupLocked(podName, value.(*PodInfo).GetPodLabels())
+			}
+		}
+		modelServerObj.mutex.Unlock()
 	} else {
 		modelServerObj = value.(*modelServer)
 		// Existing object — concurrent readers may access modelServer and pods,
 		// so we must hold the lock to prevent data races.
 		modelServerObj.mutex.Lock()
+		oldProfileRef, hasOldProfileRef := schedulerProfileReference(modelServerObj.modelServer)
 		selectorChanged := !reflect.DeepEqual(modelServerObj.modelServer.Spec.WorkloadSelector, ms.Spec.WorkloadSelector)
 		modelServerObj.modelServer = ms
-		if len(pods) != 0 {
-			// do not operate s.pods here, which are done within pod handler
+		if pods != nil {
+			// A non-nil set is an explicit replacement, so an empty set clears the
+			// previous pods instead of being ignored; callers pass nil to leave the
+			// pod set untouched. Do not operate s.pods here, which are done within
+			// pod handler.
 			modelServerObj.pods = pods
 		}
 		if selectorChanged {
@@ -924,9 +1055,28 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 				}
 			}
 		}
+
+		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
+		s.updateSchedulerProfileReferences(name,
+			optionalProfileRef(oldProfileRef, hasOldProfileRef),
+			optionalProfileRef(newProfileRef, hasNewProfileRef))
 		modelServerObj.mutex.Unlock()
 	}
+	if created {
+		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
+		s.updateSchedulerProfileReferences(name, nil,
+			optionalProfileRef(newProfileRef, hasNewProfileRef))
+	}
 	s.modelServer.Store(name, modelServerObj)
+
+	eventType := EventUpdate
+	if created {
+		eventType = EventAdd
+	}
+	s.triggerCallbacks("ModelServer", EventData{
+		EventType:   eventType,
+		ModelServer: name,
+	})
 	return nil
 }
 
@@ -936,7 +1086,13 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 		return nil
 	}
 	modelServerObj := value.(*modelServer)
+	modelServerObj.mutex.Lock()
+	if key, hasRef := schedulerProfileReference(modelServerObj.modelServer); hasRef {
+		s.updateSchedulerProfileReferences(ms, &key, nil)
+	}
+	modelServerObj.mutex.Unlock()
 	podNames := modelServerObj.getPods()
+	podRemoved := false
 	// then delete the model server from all pod info
 	for _, podName := range podNames {
 		if value, ok := s.pods.Load(podName); ok {
@@ -944,13 +1100,106 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 			podInfo.RemoveModelServer(ms)
 			if podInfo.GetModelServerCount() == 0 {
 				s.pods.Delete(podName)
+				podRemoved = true
+				// Dispatched after the removal, as DeletePod does.
+				s.triggerCallbacks("Pod", EventData{
+					EventType: EventDelete,
+					Pod:       podName,
+				})
 			}
 		} else {
 			klog.Warningf("pod %s not found", podName)
 		}
 	}
+	// As in DeletePod: removing the last pod serving a model changes the
+	// checker's answer, and no later scrape will signal it.
+	if podRemoved {
+		s.recheckSessionBoostQueues()
+	}
+
+	s.triggerCallbacks("ModelServer", EventData{
+		EventType:   EventDelete,
+		ModelServer: ms,
+	})
 
 	return nil
+}
+
+// schedulerProfileReference extracts a ModelServer's optional profile key.
+func schedulerProfileReference(ms *aiv1alpha1.ModelServer) (types.NamespacedName, bool) {
+	if ms == nil || ms.Spec.TrafficPolicy == nil ||
+		ms.Spec.TrafficPolicy.LoadBalancer == nil ||
+		ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == nil {
+		return types.NamespacedName{}, false
+	}
+	return types.NamespacedName{
+		Namespace: ms.Namespace,
+		Name:      *ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile,
+	}, true
+}
+
+func optionalProfileRef(key types.NamespacedName, ok bool) *types.NamespacedName {
+	if !ok {
+		return nil
+	}
+	return &key
+}
+
+func sameProfileRef(a, b *types.NamespacedName) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// updateSchedulerProfileReferences changes only the reverse Profile-to-MS
+// index. The caller supplies the old and new references from the ModelServer
+// values it is reconciling.
+func (s *store) updateSchedulerProfileReferences(
+	modelServerName types.NamespacedName,
+	oldProfile, newProfile *types.NamespacedName,
+) {
+	if sameProfileRef(oldProfile, newProfile) {
+		return
+	}
+	affectedProfiles := make([]types.NamespacedName, 0, 2)
+	if oldProfile != nil {
+		affectedProfiles = append(affectedProfiles, *oldProfile)
+	}
+	if newProfile != nil && (oldProfile == nil || *newProfile != *oldProfile) {
+		affectedProfiles = append(affectedProfiles, *newProfile)
+	}
+	s.schedulerProfilesMu.Lock()
+	if s.schedulerProfiles == nil {
+		s.schedulerProfiles = make(map[types.NamespacedName]*schedulerProfileInfo)
+	}
+	if oldProfile != nil {
+		if info := s.schedulerProfiles[*oldProfile]; info != nil {
+			info.modelServers.Delete(modelServerName)
+			if info.profile == nil && info.modelServers.Len() == 0 {
+				delete(s.schedulerProfiles, *oldProfile)
+			}
+		}
+	}
+	if newProfile != nil {
+		info := s.schedulerProfiles[*newProfile]
+		if info == nil {
+			info = &schedulerProfileInfo{modelServers: sets.New[types.NamespacedName]()}
+			s.schedulerProfiles[*newProfile] = info
+		}
+		info.modelServers.Insert(modelServerName)
+	}
+	s.schedulerProfilesMu.Unlock()
+
+	// Notify for each affected profile key. The payload is a bare key on
+	// purpose: by the time the async callback runs, the store already holds
+	// the current object, so carrying one would only invite stale reads.
+	for _, key := range affectedProfiles {
+		s.triggerCallbacks("SchedulerProfileReference", EventData{
+			EventType:           EventUpdate,
+			SchedulerProfileKey: key,
+		})
+	}
 }
 
 func (s *store) GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelServer {
@@ -960,6 +1209,104 @@ func (s *store) GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelServe
 	return nil
 }
 
+// AddOrUpdateSchedulerProfile stores the given SchedulerProfile and triggers
+// "SchedulerProfile" callbacks with the profile object.
+func (s *store) AddOrUpdateSchedulerProfile(profile *aiv1alpha1.SchedulerProfile) {
+	if profile == nil {
+		return
+	}
+	key := types.NamespacedName{Namespace: profile.Namespace, Name: profile.Name}
+	s.schedulerProfilesMu.Lock()
+	if s.schedulerProfiles == nil {
+		s.schedulerProfiles = make(map[types.NamespacedName]*schedulerProfileInfo)
+	}
+	info := s.schedulerProfiles[key]
+	eventType := EventAdd
+	if info == nil {
+		info = &schedulerProfileInfo{modelServers: sets.New[types.NamespacedName]()}
+		s.schedulerProfiles[key] = info
+	} else if info.profile != nil {
+		if reflect.DeepEqual(info.profile.Spec, profile.Spec) {
+			info.profile = profile
+			s.schedulerProfilesMu.Unlock()
+			return
+		}
+		eventType = EventUpdate
+	}
+	info.profile = profile
+	s.schedulerProfilesMu.Unlock()
+	s.triggerCallbacks("SchedulerProfile", EventData{
+		EventType:           eventType,
+		SchedulerProfileKey: key,
+	})
+}
+
+// DeleteSchedulerProfile removes the SchedulerProfile and triggers
+// "SchedulerProfile" callbacks for its key.
+func (s *store) DeleteSchedulerProfile(name types.NamespacedName) {
+	s.schedulerProfilesMu.Lock()
+	info := s.schedulerProfiles[name]
+	if info == nil || info.profile == nil {
+		s.schedulerProfilesMu.Unlock()
+		return
+	}
+	info.profile = nil
+	if info.modelServers.Len() == 0 {
+		delete(s.schedulerProfiles, name)
+	}
+	s.schedulerProfilesMu.Unlock()
+	s.triggerCallbacks("SchedulerProfile", EventData{
+		EventType:           EventDelete,
+		SchedulerProfileKey: name,
+	})
+}
+
+// GetSchedulerProfile returns the stored SchedulerProfile, or nil when absent.
+func (s *store) GetSchedulerProfile(name types.NamespacedName) *aiv1alpha1.SchedulerProfile {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.profile
+	}
+	return nil
+}
+
+// GetAllSchedulerProfiles returns all SchedulerProfiles in the store
+func (s *store) GetAllSchedulerProfiles() map[types.NamespacedName]*aiv1alpha1.SchedulerProfile {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	result := make(map[types.NamespacedName]*aiv1alpha1.SchedulerProfile)
+	for key, info := range s.schedulerProfiles {
+		if info.profile != nil {
+			result[key] = info.profile
+		}
+	}
+	return result
+}
+
+// GetModelServerCountForSchedulerProfile returns the number of ModelServers
+// that currently reference the given SchedulerProfile.
+func (s *store) GetModelServerCountForSchedulerProfile(name types.NamespacedName) int {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.modelServers.Len()
+	}
+	return 0
+}
+
+// GetModelServersForSchedulerProfile returns the ModelServers that currently
+// reference the given SchedulerProfile.
+func (s *store) GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.modelServers.UnsortedList()
+	}
+	return nil
+}
+
+// GetPodsByModelServer returns all pods, including draining ones.
 func (s *store) GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, error) {
 	value, ok := s.modelServer.Load(name)
 	if !ok {
@@ -977,6 +1324,22 @@ func (s *store) GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, err
 	}
 
 	return pods, nil
+}
+
+// GetSchedulablePodsByModelServer returns pods eligible for traffic routing (excludes draining).
+func (s *store) GetSchedulablePodsByModelServer(name types.NamespacedName) ([]*PodInfo, error) {
+	pods, err := s.GetPodsByModelServer(name)
+	if err != nil {
+		return nil, err
+	}
+	schedulable := make([]*PodInfo, 0, len(pods))
+	for _, pi := range pods {
+		if pi.IsDraining() {
+			continue
+		}
+		schedulable = append(schedulable, pi)
+	}
+	return schedulable, nil
 }
 
 func (s *store) AddOrUpdateExternalModelProvider(provider *aiv1alpha1.ExternalModelProvider) error {
@@ -1037,7 +1400,11 @@ func (s *store) GetDecodePods(modelServerName types.NamespacedName) ([]*PodInfo,
 
 	for _, podName := range decodePodNames {
 		if value, ok := s.pods.Load(podName); ok {
-			decodePods = append(decodePods, value.(*PodInfo))
+			pi := value.(*PodInfo)
+			if pi.IsDraining() {
+				continue
+			}
+			decodePods = append(decodePods, pi)
 		}
 	}
 
@@ -1057,7 +1424,11 @@ func (s *store) GetPrefillPods(modelServerName types.NamespacedName) ([]*PodInfo
 
 	for _, podName := range prefillPodNames {
 		if value, ok := s.pods.Load(podName); ok {
-			prefillPods = append(prefillPods, value.(*PodInfo))
+			pi := value.(*PodInfo)
+			if pi.IsDraining() {
+				continue
+			}
+			prefillPods = append(prefillPods, pi)
 		}
 	}
 
@@ -1082,7 +1453,11 @@ func (s *store) GetPrefillPodsForDecodeGroup(modelServerName types.NamespacedNam
 	prefillPods := make([]*PodInfo, 0, len(prefillPodNames))
 	for _, podName := range prefillPodNames {
 		if value, ok := s.pods.Load(podName); ok {
-			prefillPods = append(prefillPods, value.(*PodInfo))
+			pi := value.(*PodInfo)
+			if pi.IsDraining() {
+				continue
+			}
+			prefillPods = append(prefillPods, pi)
 		}
 	}
 
@@ -1123,6 +1498,10 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		}
 
 		oldPodInfo.UpdatePod(pod, engine, newModelServers)
+		s.triggerCallbacks("Pod", EventData{
+			EventType: EventUpdate,
+			Pod:       podName,
+		})
 		return nil
 	}
 
@@ -1134,8 +1513,17 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		models:      sets.New[string](),
 	}
 	s.pods.Store(podName, newPodInfo)
-	s.updatePodMetrics(newPodInfo)
-	s.updatePodModels(newPodInfo)
+	s.triggerCallbacks("Pod", EventData{
+		EventType: EventAdd,
+		Pod:       podName,
+	})
+	metricsUpdated := s.updatePodMetrics(newPodInfo)
+	modelsUpdated := s.updatePodModels(newPodInfo)
+	// Recheck once both are in: the pod only counts toward a model's capacity
+	// after its models are known.
+	if metricsUpdated || modelsUpdated {
+		s.recheckSessionBoostQueues()
+	}
 
 	return nil
 }
@@ -1170,6 +1558,10 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 				// Categorize the pod for PDGroup scheduling
 				klog.V(4).Infof("Categorizing pod %s for PDGroup scheduling, model server %s", podName, modelServerName)
 				msObj.categorizePodForPDGroup(podName, pod.Labels)
+				s.triggerCallbacks("ModelServer", EventData{
+					EventType:   EventUpdate,
+					ModelServer: modelServerName,
+				})
 			}
 		}
 	}
@@ -1192,6 +1584,9 @@ func (s *store) DeletePod(podName types.NamespacedName) error {
 			}
 		}
 		s.pods.Delete(podName)
+		// Removing the last pod serving a model changes the checker's answer
+		// (no pods -> allow), and no later scrape will signal it.
+		s.recheckSessionBoostQueues()
 		// Remove the pod's Redis counter so stale keys do not accumulate.
 		if s.onFlightCounter != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -1358,7 +1753,7 @@ func (s *store) removeModelRouteFromIndexesLocked(namespacedName string) (string
 
 				if routeSet, exists := s.gatewayModelRoutes[gatewayKey]; exists {
 					routeSet.Delete(namespacedName)
-					if routeSet.IsEmpty() {
+					if routeSet.Len() == 0 {
 						delete(s.gatewayModelRoutes, gatewayKey)
 					}
 				}
@@ -1423,22 +1818,37 @@ func (s *store) DeleteModelRoute(namespacedName string) error {
 //
 // 匹配流程 (5级优先级逐层收窄):
 //
-//   1. 基础模型匹配: routes[model] → 基础模型名精确匹配
-//      例: model="gpt-4" → 直接命中
+//  1. 基础模型匹配: routes[model] → 基础模型名精确匹配
+//     例: model="gpt-4" → 直接命中
 //
-//   2. LoRA 适配器匹配: loraRoutes[model] → LoRA 名精确匹配
-//      例: model="法律助手" → 命中 LoRA 路由, isLora=true
+//  2. LoRA 适配器匹配: loraRoutes[model] → LoRA 名精确匹配
+//     例: model="法律助手" → 命中 LoRA 路由, isLora=true
 //
-//   3. Gateway 作用域过滤: 只保留属于此 Gateway 的 ModelRoute
-//      (通过 parentRefs 匹配, 无 parentRefs 的 ModelRoute 视为全局路由)
+//  3. Gateway 作用域过滤: 只保留属于此 Gateway 的 ModelRoute
+//     (通过 parentRefs 匹配, 无 parentRefs 的 ModelRoute 视为全局路由)
 //
-//   4. 规则匹配: selectRule() → 按 Body/Header/Query 条件进一步筛选
-//      例: Header["X-Tenant"]="legal" → 只匹配含此条件的规则
+//  4. 规则匹配: selectRule() → 按 Body/Header/Query 条件进一步筛选
+//     例: Header["X-Tenant"]="legal" → 只匹配含此条件的规则
 //
-//   5. 加权随机: selectDestination() → 多个目标 ModelServer 按权重分配
-//      例: targetA weight=70, targetB weight=30 → 70%流量到A, 30%到B
-//
-func (s *store) MatchModelTarget(model string, req *http.Request, gatewayKey string) (ModelTarget, bool, *aiv1alpha1.ModelRoute, error) {
+//  5. 加权随机: selectDestination() → 多个目标 ModelServer 按权重分配
+//     例: targetA weight=70, targetB weight=30 → 70%流量到A, 30%到B
+func (s *store) MatchModelTarget(model string, req *http.Request, gatewayKey string) (ModelTarget, bool, *aiv1alpha1.ModelRoute, *aiv1alpha1.Rule, error) {
+	mr, rule, isLora, err := s.matchModelRoute(model, req, gatewayKey)
+	if err != nil {
+		return ModelTarget{}, false, nil, nil, err
+	}
+	dst, err := s.selectDestination(rule.TargetModels)
+	if err != nil {
+		return ModelTarget{}, false, nil, nil, err
+	}
+	target, err := modelTargetFromDestination(mr.Namespace, dst)
+	if err != nil {
+		return ModelTarget{}, false, nil, nil, err
+	}
+	return target, isLora, mr, rule, nil
+}
+
+func (s *store) matchModelRoute(model string, req *http.Request, gatewayKey string) (*aiv1alpha1.ModelRoute, *aiv1alpha1.Rule, bool, error) {
 	s.routeMutex.RLock()
 	defer s.routeMutex.RUnlock()
 
@@ -1454,7 +1864,7 @@ func (s *store) MatchModelTarget(model string, req *http.Request, gatewayKey str
 		// Try to find routes by lora name
 		loraRoutes, ok := s.loraRoutes[model]
 		if !ok {
-			return ModelTarget{}, false, nil, fmt.Errorf("not found route rules for model %s", model)
+			return nil, nil, false, fmt.Errorf("not found route rules for model %s", model)
 		}
 		candidateRoutes = loraRoutes
 		isLora = true
@@ -1483,23 +1893,17 @@ func (s *store) MatchModelTarget(model string, req *http.Request, gatewayKey str
 		if err != nil {
 			continue // Try next ModelRoute
 		}
-
-		dst, err := s.selectDestination(rule.TargetModels)
-		if err != nil {
-			continue // Try next ModelRoute
+		if rule == nil || len(rule.TargetModels) == 0 {
+			continue
 		}
-
-		// Found a matching ModelRoute
-		target, err := modelTargetFromDestination(mr.Namespace, dst)
-		if err != nil {
-			klog.Warningf("failed to resolve target for ModelRoute %s/%s: %v", mr.Namespace, mr.Name, err)
-			continue // Try next ModelRoute
+		if _, err := toWeightedSlice(rule.TargetModels); err != nil {
+			continue
 		}
-		return target, isLora, mr, nil
+		return mr, rule, isLora, nil
 	}
 
 	// No matching ModelRoute found
-	return ModelTarget{}, false, nil, fmt.Errorf("no matching ModelRoute found for model %s", model)
+	return nil, nil, false, fmt.Errorf("no matching ModelRoute found for model %s", model)
 }
 
 func modelTargetFromDestination(namespace string, target *aiv1alpha1.TargetModel) (ModelTarget, error) {
@@ -1676,8 +2080,8 @@ func (s *store) gcRegexCache() {
 	})
 }
 
-//   Exact: 精确相等  |  Prefix: 前缀匹配  |  Regex: 正则匹配
-//   无指定匹配条件时默认返回 true (视为通配)
+// Exact: 精确相等  |  Prefix: 前缀匹配  |  Regex: 正则匹配
+// 无指定匹配条件时默认返回 true (视为通配)
 func (s *store) matchString(sm *aiv1alpha1.StringMatch, value string) bool {
 	switch {
 	case sm.Exact != nil:
@@ -1774,20 +2178,20 @@ func selectFromWeightedSlice(weights []uint32) (int, error) {
 	return 0, nil
 }
 
-func (s *store) updatePodMetrics(pod *PodInfo) {
+func (s *store) updatePodMetrics(pod *PodInfo) bool {
 	engine := pod.GetEngine()
 	if engine == "" {
 		klog.V(2).Info("failed to find backend in pod")
-		return
+		return false
 	}
 	podObj := pod.GetPod()
 	if podObj == nil {
 		klog.V(2).Info("failed to find pod")
-		return
+		return false
 	}
 
 	if podObj.Status.PodIP == "" {
-		return
+		return false
 	}
 	port := s.getPodWorkloadPort(pod)
 	previousHistogram := getPreviousHistogram(pod)
@@ -1798,42 +2202,50 @@ func (s *store) updatePodMetrics(pod *PodInfo) {
 	if histogramMetrics != nil {
 		updateHistogramMetrics(pod, histogramMetrics)
 	}
+	return gaugeMetrics != nil
 }
 
-func (s *store) updatePodModels(podInfo *PodInfo) {
+func (s *store) updatePodModels(podInfo *PodInfo) bool {
 	engine := podInfo.GetEngine()
 	if engine == "" {
 		klog.V(2).Info("failed to find backend in pod")
-		return
+		return false
 	}
 	podObj := podInfo.GetPod()
 	if podObj == nil {
 		klog.V(2).Info("failed to find pod")
-		return
+		return false
 	}
 
 	if podObj.Status.PodIP == "" {
-		return
+		return false
 	}
 	port := s.getPodWorkloadPort(podInfo)
 	models, err := s.getPodRuntimeInspector().GetPodModels(engine, podObj, port)
 	if err != nil {
 		klog.V(4).Infof("failed to get models of pod %s/%s: %v", podObj.GetNamespace(), podObj.GetName(), err)
-		return
+		return false
 	}
 
 	podInfo.UpdateModels(models)
+	return true
 }
 
 func (s *store) getPodWorkloadPort(podInfo *PodInfo) uint32 {
-	modelServers := podInfo.GetModelServers()
-	for msName := range modelServers {
+	var fallback int32
+	for msName := range podInfo.GetModelServers() {
 		if msValue, ok := s.modelServer.Load(msName); ok {
 			ms := msValue.(*modelServer).getModelServer()
 			if ms != nil && ms.Spec.WorkloadPort.Port > 0 {
-				return uint32(ms.Spec.WorkloadPort.Port)
+				fallback = ms.Spec.WorkloadPort.Port
+				break
 			}
 		}
+	}
+	// Statically configured endpoints may carry their own port, which overrides
+	// `spec.workloadPort.port` and is the only port when the latter is unset.
+	if port := utils.EndpointPort(podInfo.GetPod(), fallback); port > 0 {
+		return uint32(port)
 	}
 	return 0
 }
@@ -1849,6 +2261,7 @@ func getPreviousHistogram(podinfo *PodInfo) map[string]*dto.Histogram {
 	if podinfo.TimeToFirstToken != nil {
 		previousHistogram[utils.TTFT] = podinfo.TimeToFirstToken
 	}
+	maps.Copy(previousHistogram, podinfo.histogramSeries)
 	return previousHistogram
 }
 
@@ -1876,19 +2289,42 @@ func updateHistogramMetrics(podinfo *PodInfo, histogramMetrics map[string]*dto.H
 			klog.V(4).Infof("Unknown histogram metric: %s", name)
 		}
 	}
+
+	podinfo.histogramSeries = make(map[string]*dto.Histogram)
+	for name, histogram := range histogramMetrics {
+		if _, known := histogramUpdateFuncs[name]; !known {
+			podinfo.histogramSeries[name] = histogram
+		}
+	}
 }
 
-// RegisterCallback registers a callback function for a specific resource
-func (s *store) RegisterCallback(kind string, callback CallbackFunc) {
+// RegisterCallback registers a callback function for a specific resource and
+// returns a function that unregisters it.
+func (s *store) RegisterCallback(kind string, callback CallbackFunc) (unregister func()) {
+	id := s.nextCallbackID.Add(1)
 	s.callbacksMu.Lock()
-	defer s.callbacksMu.Unlock()
-	s.callbacks[kind] = append(s.callbacks[kind], callback)
+	s.callbacks[kind] = append(s.callbacks[kind], callbackEntry{id: id, fn: callback})
+	s.callbacksMu.Unlock()
+
+	return func() {
+		s.callbacksMu.Lock()
+		defer s.callbacksMu.Unlock()
+		for i, entry := range s.callbacks[kind] {
+			if entry.id == id {
+				s.callbacks[kind] = slices.Delete(s.callbacks[kind], i, i+1)
+				return
+			}
+		}
+	}
 }
 
 // triggerCallbacks executes all registered callbacks for a specific event type
 func (s *store) triggerCallbacks(kind string, data EventData) {
 	s.callbacksMu.RLock()
-	callbacks := s.callbacks[kind]
+	callbacks := make([]CallbackFunc, 0, len(s.callbacks[kind]))
+	for _, entry := range s.callbacks[kind] {
+		callbacks = append(callbacks, entry.fn)
+	}
 	s.callbacksMu.RUnlock()
 	for _, callback := range callbacks {
 		go callback(data)
@@ -1950,7 +2386,7 @@ func (p *PodInfo) Contains(model string) bool {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
 
-	return p.models != nil && p.models.Contains(model)
+	return p.models != nil && p.models.Has(model)
 }
 
 // UpdateModels updates the models set with a new list of models
@@ -2007,7 +2443,7 @@ func (p *PodInfo) HasModelServer(ms types.NamespacedName) bool {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
 
-	return p.modelServer != nil && p.modelServer.Contains(ms)
+	return p.modelServer != nil && p.modelServer.Has(ms)
 }
 
 // GetModelServerCount returns the number of model servers
@@ -2076,6 +2512,13 @@ func (p *PodInfo) GetRequestRunningNum() float64 {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
 	return p.RequestRunningNum
+}
+
+// IsDraining reports whether the Pod is terminating; draining Pods stay
+// tracked but are excluded from scheduling candidates.
+func (p *PodInfo) IsDraining() bool {
+	pod := p.GetPod()
+	return pod != nil && pod.DeletionTimestamp != nil
 }
 
 // IncrOnFlightRequests atomically increments the local in-flight counter and
@@ -2405,7 +2848,7 @@ func (s *store) GetPodsByInferencePool(name types.NamespacedName) ([]*PodInfo, e
 	s.pods.Range(func(key, value interface{}) bool {
 		podInfo := value.(*PodInfo)
 		pod := podInfo.GetPod()
-		if pod != nil && pod.Namespace == name.Namespace && selector.Matches(labels.Set(podInfo.GetPodLabels())) {
+		if pod != nil && pod.Namespace == name.Namespace && !podInfo.IsDraining() && selector.Matches(labels.Set(podInfo.GetPodLabels())) {
 			pods = append(pods, podInfo)
 		}
 		return true
@@ -2436,7 +2879,7 @@ func (s *store) AddOrUpdateHTTPRoute(httpRoute *gatewayv1.HTTPRoute) error {
 
 				if routeSet, exists := s.gatewayRoutes[gatewayKey]; exists {
 					routeSet.Delete(key)
-					if routeSet.IsEmpty() {
+					if routeSet.Len() == 0 {
 						delete(s.gatewayRoutes, gatewayKey)
 					}
 				}
@@ -2479,7 +2922,7 @@ func (s *store) DeleteHTTPRoute(key string) error {
 		// Remove from gateway routes mapping
 		for gatewayKey, routeSet := range s.gatewayRoutes {
 			routeSet.Delete(key)
-			if routeSet.IsEmpty() {
+			if routeSet.Len() == 0 {
 				delete(s.gatewayRoutes, gatewayKey)
 			}
 		}

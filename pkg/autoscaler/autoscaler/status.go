@@ -40,15 +40,18 @@ type Status struct {
 	PanicModeEndsAt           int64
 	PanicModeHoldMilliseconds int64
 	History                   *algorithm.History
+	// initialRecommendationRecorded is false until the first reconcile.
+	initialRecommendationRecorded bool
 }
 
 // NewStatus 根据 Behavior 配置创建 Status，包含恐慌模式状态机和 5 个滑动窗口。
 // 各窗口的周期（freshMilliseconds）来自 Behavior 的不同字段：
-//   MaxRecommendation     ← ScaleDown.StabilizationWindow
-//   MinRecommendation     ← ScaleUp.StablePolicy.StabilizationWindow
-//   MaxCorrected          ← ScaleDown.Period
-//   MinCorrectedForStable ← ScaleUp.StablePolicy.Period
-//   MinCorrectedForPanic  ← ScaleUp.PanicPolicy.Period
+//
+//	MaxRecommendation     ← ScaleDown.StabilizationWindow
+//	MinRecommendation     ← ScaleUp.StablePolicy.StabilizationWindow
+//	MaxCorrected          ← ScaleDown.Period
+//	MinCorrectedForStable ← ScaleUp.StablePolicy.Period
+//	MinCorrectedForPanic  ← ScaleUp.PanicPolicy.Period
 //
 // 周期为 0 意味着窗口不启用，GetBest() 返回 (0, false)，即无约束。
 func NewStatus(behavior *v1alpha1.AutoscalingPolicyBehavior) *Status {
@@ -83,6 +86,19 @@ func NewStatus(behavior *v1alpha1.AutoscalingPolicyBehavior) *Status {
 			MinCorrectedForPanic:  datastructure.NewMinimumLineChartSlidingWindow[int32](behavior.ScaleUp.PanicPolicy.Period.Milliseconds()),
 		},
 	}
+}
+
+// RecordInitialRecommendation adds the current replicas to both stabilization
+// windows on the first reconcile, as Kubernetes HPA does. The history lives
+// only in memory, so it is empty after a controller restart, a policy edit and
+// a new policy. Without this, the first scale-down or scale-up would skip its
+// window.
+func (s *Status) RecordInitialRecommendation(currentInstances int32) {
+	if s.initialRecommendationRecorded {
+		return
+	}
+	s.initialRecommendationRecorded = true
+	s.AppendRecommendation(currentInstances)
 }
 
 func (s *Status) AppendRecommendation(recommendedInstances int32) {

@@ -72,6 +72,7 @@ type Store interface {
 	DeleteRunningPodFromServingGroup(modelServingName types.NamespacedName, groupName string, pod string)
 	UpdateServingGroupStatus(modelServingName types.NamespacedName, groupName string, Status ServingGroupStatus) error
 	UpdateServingGroupRevision(modelServingName types.NamespacedName, groupName string, revision string) error
+	UpdateRoleRevision(modelServingName types.NamespacedName, groupName, roleName, roleID, revision, roleTemplateHash string) error
 	// DumpCache 返回 store 缓存的 JSON dump(调试/监控用, /debug/modelserving/cache 端点)
 	DumpCache() ([]byte, error)
 }
@@ -87,7 +88,7 @@ type store struct {
 // ServingGroup 是内存里的 ServingGroup 运行态(与 API 层 workloadv1alpha1.ServingGroup 同名不同包)。
 type ServingGroup struct {
 	Name        string
-	runningPods map[string]struct{}   // 本组运行中的 pod 名集合
+	runningPods map[string]struct{} // 本组运行中的 pod 名集合
 	Revision    string
 	Status      ServingGroupStatus
 	roles       map[string]map[string]*Role // roleName → roleID → *Role, 如 prefill → prefill-0 → *Role
@@ -96,8 +97,8 @@ type ServingGroup struct {
 // Role 是内存里的 Role 运行态。
 type Role struct {
 	Name             string
-	Revision         string              // 继承所属 ServingGroup 的 Revision
-	RoleTemplateHash string              // Role 模板哈希, 供 RoleRollingUpdate 判定过时
+	Revision         string // 继承所属 ServingGroup 的 Revision
+	RoleTemplateHash string // Role 模板哈希, 供 RoleRollingUpdate 判定过时
 	Status           RoleStatus
 }
 
@@ -513,6 +514,23 @@ func (s *store) UpdateServingGroupStatus(modelServingName types.NamespacedName, 
 	} else {
 		return fmt.Errorf("failed to find ServingGroup %s in modelServing %s", groupName, modelServingName.Namespace+"/"+modelServingName.Name)
 	}
+	return nil
+}
+
+func (s *store) UpdateRoleRevision(modelServingName types.NamespacedName, groupName, roleName, roleID, revision, roleTemplateHash string) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	group, ok := s.servingGroup[modelServingName][groupName]
+	if !ok {
+		return fmt.Errorf("failed to find ServingGroup %s in modelServing %s", groupName, modelServingName.Namespace+"/"+modelServingName.Name)
+	}
+	role, ok := group.roles[roleName][roleID]
+	if !ok {
+		return fmt.Errorf("failed to find Role %s/%s in ServingGroup %s", roleName, roleID, groupName)
+	}
+	role.Revision = revision
+	role.RoleTemplateHash = roleTemplateHash
 	return nil
 }
 

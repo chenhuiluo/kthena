@@ -17,9 +17,13 @@ limitations under the License.
 package plugins
 
 import (
+	"fmt"
+	"slices"
+
+	"k8s.io/apimachinery/pkg/runtime"
+
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
-	"istio.io/istio/pkg/slices"
 )
 
 const LoraAffinityPluginName = "lora-affinity"
@@ -30,7 +34,7 @@ type LoraAffinity struct {
 
 var _ framework.FilterPlugin = &LoraAffinity{}
 
-func NewLoraAffinity() *LoraAffinity {
+func NewLoraAffinity(_ BuildContext) *LoraAffinity {
 	return &LoraAffinity{
 		name: LoraAffinityPluginName,
 	}
@@ -41,7 +45,16 @@ func (l *LoraAffinity) Name() string {
 }
 
 func (l *LoraAffinity) Filter(ctx *framework.Context, pods []*datastore.PodInfo) []*datastore.PodInfo {
-	return slices.FilterInPlace(pods, func(info *datastore.PodInfo) bool {
-		return info.Contains(ctx.Model)
+	return slices.DeleteFunc(pods, func(info *datastore.PodInfo) bool {
+		return !info.Contains(ctx.Model)
 	})
+}
+
+// ValidateLoraAffinityArgs validates the lora-affinity plugin arguments: the
+// plugin takes no arguments, so any non-empty args are rejected.
+func ValidateLoraAffinityArgs(pluginArg runtime.RawExtension, _ bool) error {
+	if !noPluginArgs(pluginArg) {
+		return fmt.Errorf("lora-affinity plugin takes no arguments")
+	}
+	return nil
 }

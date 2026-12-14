@@ -52,7 +52,7 @@ Session boost is designed for these scenarios:
 Session boost is **not** needed when:
 
 - Your workload is single-turn (independent requests with no shared prefix).
-- You need multi-tenant fairness as the primary scheduling concern (use [fairness scheduling](./fairness-scheduling) instead). Session sticky routing is complementary and can be combined with session boost (see [Operational Notes](#operational-notes)).
+- You need multi-tenant fairness as the primary scheduling concern (use [fairness scheduling](./fairness-scheduling) instead). Session sticky routing is complementary and can be combined with session boost (see [session sticky](./session-sticky) and [Operational Notes](#operational-notes)).
 
 ## Prerequisites
 
@@ -178,10 +178,14 @@ Ordering by completion time (rather than a plain LIFO on arrival) keeps the queu
 
 The queue uses two-level admission control to avoid flooding backends:
 
-1. **Inflight limit**: at most `SESSION_BOOST_INFLIGHT_PER_POD` requests can be in-flight per backend pod; the total limit is that value times the number of backend pods serving the model.
-2. **Backend metrics check**: the queue checks backend pod metrics to confirm at least one pod has available capacity before dispatching. These metrics are refreshed by the router's periodic metrics scrape (`METRICS_SCRAPE_INTERVAL`, default `1s`). The backpressure loop is fully event-driven: it re-checks capacity on request completion and on new arrivals. In single-router operation a backend frees capacity only when one of this router's own requests completes, which is exactly a request-completion event — so releases and arrivals alone cover every dequeue opportunity, and no independent polling timer is needed.
+1. **Inflight limit**: at most `SESSION_BOOST_INFLIGHT_PER_POD` requests can be in-flight per backend pod; the total limit is that value times the number of backend pods. The backend pods of a model are the pods of the `ModelServer`s that its `ModelRoute` targets, so the limit also applies when the `ModelRoute` model name differs from the model name served by the backend. Rules whose `modelMatch.body.model` names another model and targets with `weight: 0` are not counted, and for a LoRA adapter only pods that have loaded the adapter are counted.
+2. **Backend metrics check**: the queue checks the metrics of these backend pods to confirm at least one pod has available capacity before dispatching. These metrics are refreshed by the router's periodic metrics scrape (`METRICS_SCRAPE_INTERVAL`, default `1s`). The backpressure loop is event-driven: it re-checks capacity on request completion, on new arrivals, and whenever a backend pod's metrics or served models are refreshed while requests are held. The refresh re-check is triggered per pod as soon as that pod's scrape completes, so a slow or unresponsive pod does not delay re-checks driven by other pods. It is needed because the capacity check reads cached metrics: when a request completes, the cached metrics can still show the backend as busy, and capacity can also grow without a completion (for example, when a new backend pod becomes Ready).
 
 When a request completes, the queue immediately attempts to dequeue the next request (release-driven dequeue) rather than waiting for the next metrics refresh.
+
+:::note
+Both checks are computed per model name over all backend pods the model can be routed to. The `ModelServer` a request actually reaches is chosen only after it leaves the queue (by rule matching on headers or URI and by target weights), so when a model is split across several `ModelServer`s the checks are approximate and can admit more requests than the selected `ModelServer` can absorb. For example, with 90/10 weights an idle pod of the 10% `ModelServer` lets a request through that most likely lands on the saturated 90% one; with 50/50 weights over a 1-pod and a 4-pod `ModelServer`, the limit is 5 x `SESSION_BOOST_INFLIGHT_PER_POD` but the 1-pod `ModelServer` receives about 2.5 times its share. This only loosens backpressure and never blocks requests. Backpressure is most accurate when a route targets a single `ModelServer`, or when target weights are roughly proportional to the pod counts of similarly sized `ModelServer`s.
+:::
 
 ### Queue Wait Timeout (504 Rejection)
 
@@ -218,7 +222,7 @@ Recommended tuning:
 
 - **Many concurrent conversations**: increase `SESSION_BOOST_MAX_SESSIONS` so that active sessions are not evicted from the LRU cache before their follow-up arrives. The default (`4096`) suits most deployments; raise it if you serve a larger number of simultaneous conversations.
 - **High-throughput backends**: the default per-pod inflight limit (`SESSION_BOOST_INFLIGHT_PER_POD=16`) is conservative. Size it from the per-pod concurrency (e.g., vLLM's `--max-num-seqs`); the total limit scales with the number of backend pods. Reduce for conservative admission control; increase for backends that handle high parallelism.
-- **Faster reaction to capacity changes**: the queue re-checks capacity whenever one of its own requests completes or a new request arrives. The capacity check reads the pod metrics scraped every `METRICS_SCRAPE_INTERVAL` (default `1s`); lower it if you want the check to read fresher pod metrics, keeping in mind it also increases metrics scraping load.
+- **Faster reaction to capacity changes**: the queue re-checks capacity whenever one of its own requests completes, a new request arrives, or a backend pod's cached metrics or served models are refreshed while requests are held. Lower `METRICS_SCRAPE_INTERVAL` (default `1s`) if you need the queue to notice freed capacity sooner, keeping in mind it also increases metrics scraping load.
 
 ## Verify Session Boost
 
@@ -250,7 +254,7 @@ To observe the effect, generate concurrent load with multiple simultaneous multi
 ## Operational Notes
 
 - Session state is **in memory** on each router instance. In multi-replica deployments, state is not shared across replicas. Combine with session sticky routing to ensure the same session hits the same router instance.
-- Session boost does not guarantee pod affinity. For maximum prefix cache benefit, combine with session sticky routing so boosted requests reach the pod that holds the warm KV cache.
+- Session boost does not guarantee pod affinity. For maximum prefix cache benefit, combine with [session sticky routing](./session-sticky) so boosted requests reach the pod that holds the warm KV cache.
 - Requests without the configured session header are enqueued as normal (non-boosted) requests.
 - Session tracking does not survive router restarts.
 
@@ -265,7 +269,7 @@ Verify that:
 
 ### TTFT is not improving despite boost
 
-Session boost only controls queue ordering. If the boosted request is routed to a different pod than the one holding the warm prefix cache, no TTFT improvement occurs. Combine session boost with session sticky routing for full benefit.
+Session boost only controls queue ordering. If the boosted request is routed to a different pod than the one holding the warm prefix cache, no TTFT improvement occurs. Combine session boost with [session sticky routing](./session-sticky) for full benefit.
 
 ### High memory usage from session tracking
 

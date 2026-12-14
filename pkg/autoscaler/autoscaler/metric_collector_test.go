@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,8 +421,250 @@ func TestUpdateMetricsKeepsReadyPodMetricsWhenAnotherPodIsUnready(t *testing.T) 
 		"queue_depth_alt": {Pod: &workload.PodMetricSource{Name: "queue_depth_alt", Uri: "/metrics-alt", Port: int32(port)}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, int32(1), unreadyCount)
+	// Both groups select the same pods, so each metric sees the unready pod.
+	require.Equal(t, map[string]int32{"queue_depth": 1, "queue_depth_alt": 1}, unreadyCount)
 	// Expected behavior: scrape the ready pod even though another matching pod is unready.
-	require.Equal(t, float64(40), readyMetrics["queue_depth"])
-	require.Equal(t, float64(40), readyMetrics["queue_depth_alt"])
+	require.Len(t, readyMetrics["queue_depth"], 1)
+	require.Len(t, readyMetrics["queue_depth_alt"], 1)
+	require.Equal(t, float64(40), readyMetrics["queue_depth"][0]["queue_depth"])
+	require.Equal(t, float64(40), readyMetrics["queue_depth_alt"][0]["queue_depth_alt"])
+}
+
+func TestUpdateMetricsReturnsOneEntryPerReadyPod(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth 40\n")
+	}))
+	t.Cleanup(server.Close)
+
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(serverURL.Port())
+	require.NoError(t, err)
+
+	labels := map[string]string{
+		workload.ModelServingNameLabelKey: "model",
+		workload.EntryLabelKey:            "true",
+	}
+	podA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default", Labels: labels},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "127.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	podB := podA.DeepCopy()
+	podB.Name = "pod-b"
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(podA))
+	require.NoError(t, indexer.Add(podB))
+	podLister := corelister.NewPodLister(indexer)
+
+	policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}}
+	collector := NewMetricCollector(
+		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+		policy,
+		algorithm.Metrics{"queue_depth": 10},
+	)
+
+	unreadyCount, readyMetrics, _, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+		"queue_depth": {Pod: &workload.PodMetricSource{Name: "queue_depth", Port: int32(port)}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]int32{"queue_depth": 0}, unreadyCount)
+	// The recommendation algorithm averages over entries, so each ready pod must
+	// keep its own value instead of being summed into a single entry.
+	require.Equal(t, map[string][]algorithm.Metrics{"queue_depth": {{"queue_depth": 40}, {"queue_depth": 40}}}, readyMetrics)
+}
+
+func TestUpdateMetricsKeepsReadyPodWithFailedScrapeAsMissing(t *testing.T) {
+	// The first scrape succeeds and every later one returns HTTP 500, so exactly
+	// one of the two ready pods fails regardless of scrape order.
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) > 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth 40\n")
+	}))
+	t.Cleanup(server.Close)
+
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(serverURL.Port())
+	require.NoError(t, err)
+
+	labels := map[string]string{
+		workload.ModelServingNameLabelKey: "model",
+		workload.EntryLabelKey:            "true",
+	}
+	podA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default", Labels: labels},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "127.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	podB := podA.DeepCopy()
+	podB.Name = "pod-b"
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(podA))
+	require.NoError(t, indexer.Add(podB))
+	podLister := corelister.NewPodLister(indexer)
+
+	policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}}
+	collector := NewMetricCollector(
+		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+		policy,
+		algorithm.Metrics{"queue_depth": 10},
+	)
+
+	unreadyCount, readyMetrics, _, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+		"queue_depth": {Pod: &workload.PodMetricSource{Name: "queue_depth", Port: int32(port)}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]int32{"queue_depth": 0}, unreadyCount)
+	// The failed pod stays as an empty entry (missing), not dropped and not zero,
+	// so the recommendation algorithm can apply its missing-pod handling.
+	require.ElementsMatch(t, []algorithm.Metrics{{"queue_depth": 40}, {}}, readyMetrics["queue_depth"])
+}
+
+func TestUpdateMetricsTreatsNonFinitePodValuesAsMissing(t *testing.T) {
+	for _, invalid := range []string{"NaN", "+Inf", "-Inf"} {
+		t.Run(invalid, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > 1 {
+					_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth "+invalid+"\n")
+					return
+				}
+				_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth 40\n")
+			}))
+			t.Cleanup(server.Close)
+
+			serverURL, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			port, err := strconv.Atoi(serverURL.Port())
+			require.NoError(t, err)
+
+			labels := map[string]string{
+				workload.ModelServingNameLabelKey: "model",
+				workload.EntryLabelKey:            "true",
+			}
+			podA := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default", Labels: labels},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "127.0.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			podB := podA.DeepCopy()
+			podB.Name = "pod-b"
+
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, indexer.Add(podA))
+			require.NoError(t, indexer.Add(podB))
+			podLister := corelister.NewPodLister(indexer)
+
+			policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}}
+			collector := NewMetricCollector(
+				&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+				policy,
+				algorithm.Metrics{"queue_depth": 10},
+			)
+
+			unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+				"queue_depth": {Pod: &workload.PodMetricSource{Name: "queue_depth", Port: int32(port)}},
+			})
+			require.NoError(t, err)
+			require.Equal(t, map[string]int32{"queue_depth": 0}, unreadyCount)
+			alg := algorithm.RecommendedInstancesAlgorithm{
+				MinInstances:                  1,
+				MaxInstances:                  10,
+				CurrentInstancesCount:         2,
+				Tolerance:                     0.1,
+				MetricTargets:                 algorithm.Metrics{"queue_depth": 10},
+				UnreadyInstancesCountByMetric: unreadyCount,
+				ReadyInstancesMetrics:         readyMetrics,
+				ExternalMetrics:               externalMetrics,
+			}
+			recommended, skip := alg.GetRecommendedInstances()
+			require.False(t, skip)
+			assert.Equal(t, int32(4), recommended)
+			assert.ElementsMatch(t, []algorithm.Metrics{{"queue_depth": 40}, {}}, readyMetrics["queue_depth"])
+		})
+	}
+}
+
+func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "# TYPE waiting gauge\nwaiting 0\n# TYPE kv gauge\nkv 0\n")
+	}))
+	t.Cleanup(server.Close)
+
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(serverURL.Port())
+	require.NoError(t, err)
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, pod := range []struct{ name, role string }{
+		{"prefill-0", "prefill"}, {"prefill-1", "prefill"},
+		{"decode-0", "decode"}, {"decode-1", "decode"},
+	} {
+		require.NoError(t, indexer.Add(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: pod.name, Namespace: "default", Labels: map[string]string{
+				workload.ModelServingNameLabelKey: "model",
+				workload.EntryLabelKey:            "true",
+				"role":                            pod.role,
+			}},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				PodIP:      "127.0.0.1",
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}))
+	}
+	podLister := corelister.NewPodLister(indexer)
+
+	targets := algorithm.Metrics{"waiting": 10, "kv": 0.8}
+	policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}}
+	collector := NewMetricCollector(
+		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+		policy,
+		targets,
+	)
+
+	unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+		"waiting": {Pod: &workload.PodMetricSource{Name: "waiting", Port: int32(port),
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "prefill"}}}},
+		"kv": {Pod: &workload.PodMetricSource{Name: "kv", Port: int32(port),
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "decode"}}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string][]algorithm.Metrics{
+		"waiting": {{"waiting": 0}, {"waiting": 0}},
+		"kv":      {{"kv": 0}, {"kv": 0}},
+	}, readyMetrics)
+	require.Equal(t, map[string]int32{"waiting": 0, "kv": 0}, unreadyCount)
+
+	// Neither metric counts the other metric's pods as missing, so zero load reaches the minimum.
+	alg := algorithm.RecommendedInstancesAlgorithm{
+		MinInstances:                  1,
+		MaxInstances:                  10,
+		CurrentInstancesCount:         4,
+		Tolerance:                     0.1,
+		MetricTargets:                 targets,
+		UnreadyInstancesCountByMetric: unreadyCount,
+		ReadyInstancesMetrics:         readyMetrics,
+		ExternalMetrics:               externalMetrics,
+	}
+	recommended, skip := alg.GetRecommendedInstances()
+	require.False(t, skip)
+	require.Equal(t, int32(1), recommended)
 }

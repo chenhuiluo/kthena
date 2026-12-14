@@ -28,13 +28,14 @@ type Metrics = map[string]float64
 // 回答的问题："在当前指标值下，需要多少个副本才能让每个副本的平均负载恰好等于目标值？"
 //
 // 两条计算路径：
-//   Instance 指标（每 Pod 维度，如 GPU Cache 利用率）：
-//     recommended = ceil( Σ(metric_value_i) / target )
-//     直觉：总负载 ÷ 单副本目标容量 = 需要的副本数
 //
-//   External 指标（全局维度，如 Prometheus 查询的系统级 QPS）：
-//     recommended = ceil( metric_value / target )
-//     直觉：全局需求量 ÷ 系统级目标 = 需要的副本数
+//	Instance 指标（每 Pod 维度，如 GPU Cache 利用率）：
+//	  recommended = ceil( Σ(metric_value_i) / target )
+//	  直觉：总负载 ÷ 单副本目标容量 = 需要的副本数
+//
+//	External 指标（全局维度，如 Prometheus 查询的系统级 QPS）：
+//	  recommended = ceil( metric_value / target )
+//	  直觉：全局需求量 ÷ 系统级目标 = 需要的副本数
 //
 // 关键设计点：
 //   - 容忍带 Tolerance：|ratio - 1.0| <= 0.10 内不伸缩（防抖静区）
@@ -47,9 +48,11 @@ type RecommendedInstancesAlgorithm struct {
 	CurrentInstancesCount int32
 	Tolerance             float64
 	MetricTargets         Metrics
-	UnreadyInstancesCount int32
-	ReadyInstancesMetrics []Metrics
-	ExternalMetrics       Metrics
+	// UnreadyInstancesCountByMetric and ReadyInstancesMetrics are keyed by metric
+	// name and cover only the pods selected for that metric.
+	UnreadyInstancesCountByMetric map[string]int32
+	ReadyInstancesMetrics         map[string][]Metrics
+	ExternalMetrics               Metrics
 }
 
 // GetRecommendedInstances 执行推荐算法。
@@ -57,7 +60,7 @@ type RecommendedInstancesAlgorithm struct {
 //   - recommendedInstances: 推荐的副本数
 //   - skip=true: 当前状态在容忍带内或无有效指标，不需要伸缩（调用方应返回 -1）
 func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommendedInstances int32, skip bool) {
-	klog.InfoS("start to getRecommendedInstances", "args", alg)
+	klog.V(4).InfoS("start to getRecommendedInstances", "args", alg)
 	if alg.CurrentInstancesCount < alg.MinInstances {
 		return alg.MinInstances, false
 	}
@@ -82,8 +85,8 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 				alg.Tolerance,
 				name,
 				target,
-				alg.UnreadyInstancesCount,
-				alg.ReadyInstancesMetrics,
+				alg.UnreadyInstancesCountByMetric[name],
+				alg.ReadyInstancesMetrics[name],
 			); ok {
 				updateRecommendation(&recommendedInstances, &skip, desired)
 			}

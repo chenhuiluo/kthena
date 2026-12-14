@@ -18,8 +18,8 @@ package podgroupmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +28,7 @@ import (
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apiextinformers "k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -87,12 +88,14 @@ const (
 	groupNameKey    = "GroupName"
 )
 
+var errPodGroupInformerNotInitialized = errors.New("PodGroup informer is not initialized")
+
 // Manager 管理 PodGroup 的 gang 调度管理器(实现 model_serving_controller 的 PodGroupManager 接口)
 type Manager struct {
-	kubeClient                   kubernetes.Interface
-	volcanoClient                volcanoclient.Interface
+	kubeClient    kubernetes.Interface
+	volcanoClient volcanoclient.Interface
 	// hasPodGroupCRD: 集群是否装了 PodGroup CRD(动态, watch CRD 变更更新); 决定是否建 PodGroup
-	hasPodGroupCRD               atomic.Bool
+	hasPodGroupCRD atomic.Bool
 	// hasSubGroupPolicy: PodGroup CRD 是否支持 subGroupPolicy 字段; 支持则启用 per-role gang
 	hasSubGroupPolicy            atomic.Bool
 	podGroupInformerInitCallback func(cache.SharedIndexInformer)
@@ -281,7 +284,7 @@ func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alph
 
 	podGroupLister := m.GetPodGroupLister()
 	if podGroupLister == nil {
-		return fmt.Errorf("PodGroup informer is not initialized"), enqueueAfter
+		return errPodGroupInformerNotInitialized, enqueueAfter
 	}
 	podGroup, err := podGroupLister.PodGroups(ms.Namespace).Get(pgName)
 	if err != nil {
@@ -301,13 +304,15 @@ func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alph
 // shouldCreatePodGroup checks if gang scheduling or networkTopology scheduling is enabled for the ModelServing.
 // These advanced scheduling features are only effective when used with the "volcano" scheduler.
 // shouldCreatePodGroup 判断是否为该 ModelServing 建 PodGroup, 只看两个条件(与 GangPolicy 无关):
-//   ① 集群装了 PodGroup CRD(hasPodGroupCRD)
-//   ② Spec.SchedulerName == "volcano"(默认)
+//
+//	① 集群装了 PodGroup CRD(hasPodGroupCRD)
+//	② Spec.SchedulerName == "volcano"(默认)
 //
 // why 与 GangPolicy 无关: PodGroup 创建是调度基础设施(只要用 volcano 调度就要 gang 单元),
-//   GangPolicy 只收紧 MinMember(决定 gang 门槛多严), 不决定建不建。
-//   最简单单 Role replicas=1 也建 PodGroup(MinMember=1, 单 Pod 必然满足, 无约束)。
-//   改成非 volcano 调度器则不建, Pod 回退普通 K8s 调度。
+//
+//	GangPolicy 只收紧 MinMember(决定 gang 门槛多严), 不决定建不建。
+//	最简单单 Role replicas=1 也建 PodGroup(MinMember=1, 单 Pod 必然满足, 无约束)。
+//	改成非 volcano 调度器则不建, Pod 回退普通 K8s 调度。
 func (m *Manager) shouldCreatePodGroup(ms *workloadv1alpha1.ModelServing) bool {
 	// If PodGroup CRD is not present, gang scheduling is not supported.
 	if !m.hasPodGroupCRD.Load() {
@@ -330,7 +335,8 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 
 // createPodGroup 为一个 ServingGroup 创建 PodGroup(group 级 gang 调度单元)。
 // 流程: calculateRequirements 算 MinMember/资源 → 构造 PodGroup(名=组名, label=group-name, 注解 kube-group, OwnerRef→ModelServing)
-//   → 继承 queue(ModelServing 注解) → 网络拓扑 → subGroupPolicy(若 CRD 支持) → Create。
+//
+//	→ 继承 queue(ModelServing 注解) → 网络拓扑 → subGroupPolicy(若 CRD 支持) → Create。
 func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string) error {
 	// Calculate total pods and resources for this ServingGroup
 	// minMember: total pods across all roles
@@ -399,10 +405,12 @@ func (m *Manager) buildOwnerReference(ms *workloadv1alpha1.ModelServing) []metav
 //   - 聚合资源(× minRoleReplicas 份)
 //
 // 例: 无 GangPolicy + 单 Role(Replicas=2,WorkerReplicas=1) → MinMember = (1+1)×2 = 4(全部 4 pod, 无约束)
-//     有 {prefill:1,decode:1} + 2P2D(各 WorkerReplicas=0) → MinMember = 1×1 + 1×1 = 2(只需 1P+1D 凑齐即放行)
+//
+//	有 {prefill:1,decode:1} + 2P2D(各 WorkerReplicas=0) → MinMember = 1×1 + 1×1 = 2(只需 1P+1D 凑齐即放行)
 //
 // why 用 min(MinRoleReplicas, Replicas): GangPolicy 是 gang 门槛"至少各 N 个", 不是"各起 N 个";
-//   实际副本数由 Role.Replicas 决定。min 保证门槛不超实际副本数。
+//
+//	实际副本数由 Role.Replicas 决定。min 保证门槛不超实际副本数。
 //
 // 返回: minMember(PodGroup.Spec.MinMember), minRoleMember(每 Role pod 数, 供 subGroupPolicy), minResources(聚合资源)
 func (m *Manager) calculateRequirements(ms *workloadv1alpha1.ModelServing) (int, map[string]int32, corev1.ResourceList) {
@@ -508,7 +516,11 @@ func (m *Manager) getExistingPodGroups(ctx context.Context, ms *workloadv1alpha1
 func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *schedulingv1beta1.PodGroup, ms *workloadv1alpha1.ModelServing) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Get latest podgroup from informer store
-		currentPodGroup, getErr := m.PodGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
+		podGroupLister := m.GetPodGroupLister()
+		if podGroupLister == nil {
+			return errPodGroupInformerNotInitialized
+		}
+		currentPodGroup, getErr := podGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
 		if getErr != nil {
 			return getErr
 		}
@@ -520,9 +532,10 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		updated.Spec.MinMember = int32(minMember)
 		updated.Spec.MinResources = &minResources
 
-		// Sync queue name from ModelServing annotations if configured.
-		// When the queue annotation is removed (or set to empty) queue field is set to empty string.
-		updated.Spec.Queue = extractQueueName(ms)
+		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
+		if queue := extractQueueName(ms); queue != "" {
+			updated.Spec.Queue = queue
+		}
 
 		syncPodGroupNetworkTopology(ms, &updated.Spec)
 
@@ -602,7 +615,9 @@ func calculateRequiredRoleNames(expectedReplicas int, existRoleList []datastore.
 // AnnotatePodWithPodGroup 给 Pod 注解, 把它绑到本 ServingGroup 的 PodGroup(gang 单元)。
 // 注 scheduling.volcano.sh/kube-group=组名(让 volcano 知道这个 Pod 属于哪个 gang) + task spec。
 // why 用注解而非 OwnerRef: Pod 与 PodGroup 不是父子关系, 只是"归属于同一 gang";
-//   OwnerRef 都指向 ModelServing, gang 归属靠注解表达(见开篇图)。
+//
+//	OwnerRef 都指向 ModelServing, gang 归属靠注解表达(见开篇图)。
+//
 // shouldCreatePodGroup 为 false(非 volcano 调度)时跳过, Pod 不带 gang 注解。
 func (m *Manager) AnnotatePodWithPodGroup(pod *corev1.Pod, ms *workloadv1alpha1.ModelServing, groupName, taskName string) {
 	if !m.shouldCreatePodGroup(ms) {
@@ -685,11 +700,7 @@ func syncPodGroupNetworkTopology(ms *workloadv1alpha1.ModelServing, spec *schedu
 }
 
 func hasPodGroupChanged(current, updated *schedulingv1beta1.PodGroup) bool {
-	return current.Spec.MinMember != updated.Spec.MinMember ||
-		!reflect.DeepEqual(current.Spec.MinResources, updated.Spec.MinResources) ||
-		!reflect.DeepEqual(current.Spec.NetworkTopology, updated.Spec.NetworkTopology) ||
-		!reflect.DeepEqual(current.Spec.SubGroupPolicy, updated.Spec.SubGroupPolicy) ||
-		current.Spec.Queue != updated.Spec.Queue
+	return !apiequality.Semantic.DeepEqual(current.Spec, updated.Spec)
 }
 
 // appendSubGroupPolicy 给 PodGroup 加 per-role subGroupPolicy(仅 PodGroup CRD 支持时调用)。
@@ -698,6 +709,7 @@ func hasPodGroupChanged(current, updated *schedulingv1beta1.PodGroup) bool {
 //   - MatchLabelKeys: RoleIDKey(按 role-id 分子组)
 //   - SubGroupSize: podsPerRole(每实例 pod 数, 即一个子组多大)
 //   - MinSubGroups: min(MinRoleReplicas, Replicas)(至少几个子组满足才放行)
+//
 // 效果: prefill 与 decode 各自作为独立子组, 两者都满足最小子组数后整个 PodGroup 才解冻。
 // why: 比 MinMember 更精细 — MinMember 只看总数, subGroupPolicy 保证每 Role 各自达标(PD 的 P 和 D 各自至少 N 个)。
 func appendSubGroupPolicy(ms *workloadv1alpha1.ModelServing, podGroup *schedulingv1beta1.PodGroup, minRoleMember map[string]int32) *schedulingv1beta1.PodGroup {

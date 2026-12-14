@@ -18,14 +18,100 @@ package utils
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/accesslog"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 )
+
+var (
+	accessLogTextSelectedPodRE = regexp.MustCompile(`selected_pod=([^\s]+)`)
+	accessLogJSONSelectedPodRE = regexp.MustCompile(`"selected_pod"\s*:\s*"([^"]*)"`)
+)
+
+type selectedBackend struct {
+	pod         string
+	modelServer string
+}
+
+// SelectedPodAfterChatURLHeaders sends a chat request and reads selected_pod from router logs.
+func SelectedPodAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, extra map[string]string) string {
+	t.Helper()
+	return selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, extra, DefaultChatMaxTokens).pod
+}
+
+// SelectedPodAfterChatURLMaxTokens is SelectedPodAfterChatURLHeaders with the
+// request's max_tokens. Echo-mode mocks reject prompts longer than max_tokens.
+func SelectedPodAfterChatURLMaxTokens(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, maxTokens int) string {
+	t.Helper()
+	return selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, nil, maxTokens).pod
+}
+
+func selectedBackendAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, extra map[string]string, maxTokens int) selectedBackend {
+	t.Helper()
+	requestID := "e2e-router-" + RandomString(16)
+	headers := map[string]string{"x-request-id": requestID}
+	for k, v := range extra {
+		headers[k] = v
+	}
+	_ = checkChatCompletions(t, url, modelName, messages, headers, maxTokens)
+
+	ctx := context.Background()
+	deadline := time.Now().Add(45 * time.Second)
+	tailLines := int64(4000)
+	for time.Now().Before(deadline) {
+		for _, pod := range GetReadyRouterPods(t, kube, kthenaNamespace) {
+			tl := tailLines
+			raw, err := kube.CoreV1().Pods(kthenaNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{TailLines: &tl}).Do(ctx).Raw()
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(raw), "\n") {
+				if backend := selectedBackendFromAccessLogLine(line, requestID); backend.pod != "" {
+					return backend
+				}
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	require.Failf(t, "selected_pod not found in router access logs", "request_id=%s", requestID)
+	return selectedBackend{}
+}
+
+func selectedBackendFromAccessLogLine(line, requestID string) selectedBackend {
+	entry, ok := ParseRouterAccessLogLine([]byte(line))
+	if ok && entry.RequestID == requestID && entry.SelectedPod != "" {
+		return selectedBackend{pod: entry.SelectedPod, modelServer: entry.ModelServer}
+	}
+	// Fallback for lines that only match the request-id + selected_pod regexes.
+	if pod := selectedPodFromAccessLogLine(line, requestID); pod != "" {
+		return selectedBackend{pod: pod}
+	}
+	return selectedBackend{}
+}
+
+func selectedPodFromAccessLogLine(line, requestID string) string {
+	if !strings.Contains(line, "request_id="+requestID) &&
+		!strings.Contains(line, `"request_id":"`+requestID+`"`) {
+		return ""
+	}
+	if m := accessLogTextSelectedPodRE.FindStringSubmatch(line); len(m) > 1 {
+		return m[1]
+	}
+	if m := accessLogJSONSelectedPodRE.FindStringSubmatch(line); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
 
 // ParseRouterAccessLogLine parses either supported Router access-log format.
 func ParseRouterAccessLogLine(line []byte) (accesslog.AccessLogEntry, bool) {
@@ -72,40 +158,37 @@ func parseTextRouterAccessLog(line string) (accesslog.AccessLogEntry, bool) {
 	}
 	entry.Timestamp, _ = time.Parse(time.RFC3339Nano, line[1:closingBracket])
 
+	// String values may be quoted, and a quoted one can hold spaces, so read them
+	// by field name rather than by splitting the line on whitespace.
+	for name, target := range map[string]*string{
+		"model_name":     &entry.ModelName,
+		"model_route":    &entry.ModelRoute,
+		"model_server":   &entry.ModelServer,
+		"selected_pod":   &entry.SelectedPod,
+		"request_id":     &entry.RequestID,
+		"backend_type":   &entry.BackendType,
+		"backend_name":   &entry.BackendName,
+		"upstream_model": &entry.UpstreamModel,
+		"error_origin":   &entry.ErrorOrigin,
+		"gateway":        &entry.Gateway,
+		"http_route":     &entry.HTTPRoute,
+		"inference_pool": &entry.InferencePool,
+	} {
+		if value, ok := textAccessLogField(line, name); ok {
+			*target = unquoteTextAccessLogValue(value)
+		}
+	}
+
 	for _, field := range remainder[1:] {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
 			continue
 		}
 		switch key {
-		case "model_name":
-			entry.ModelName = value
-		case "model_route":
-			entry.ModelRoute = value
-		case "model_server":
-			entry.ModelServer = value
-		case "selected_pod":
-			entry.SelectedPod = value
-		case "request_id":
-			entry.RequestID = value
-		case "backend_type":
-			entry.BackendType = value
-		case "backend_name":
-			entry.BackendName = value
-		case "upstream_model":
-			entry.UpstreamModel = value
 		case "upstream_status_code":
 			entry.UpstreamStatusCode, _ = strconv.Atoi(value)
 		case "upstream_attempts":
 			entry.UpstreamAttempts, _ = strconv.Atoi(value)
-		case "error_origin":
-			entry.ErrorOrigin = value
-		case "gateway":
-			entry.Gateway = value
-		case "http_route":
-			entry.HTTPRoute = value
-		case "inference_pool":
-			entry.InferencePool = value
 		case "tokens":
 			_, _ = fmt.Sscanf(value, "%d/%d", &entry.InputTokens, &entry.OutputTokens)
 		case "timings":
@@ -118,7 +201,7 @@ func parseTextRouterAccessLog(line string) (accesslog.AccessLogEntry, bool) {
 		}
 	}
 	if value, ok := textAccessLogField(line, "error"); ok {
-		errorType, message, _ := strings.Cut(value, ":")
+		errorType, message, _ := strings.Cut(unquoteTextAccessLogValue(value), ":")
 		entry.Error = &accesslog.ErrorInfo{Type: errorType, Message: message}
 	}
 	return entry, isRouterAccessLogEntry(entry)
@@ -142,6 +225,16 @@ var textAccessLogFieldNames = []string{
 	"inference_pool",
 	"tokens",
 	"timings",
+}
+
+func unquoteTextAccessLogValue(value string) string {
+	if !strings.HasPrefix(value, `"`) {
+		return value
+	}
+	if unquoted, err := strconv.Unquote(value); err == nil {
+		return unquoted
+	}
+	return value
 }
 
 func textAccessLogField(line, name string) (string, bool) {

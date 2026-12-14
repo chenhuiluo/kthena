@@ -39,10 +39,10 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -56,6 +56,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/providers"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/sessionsticky"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/testutil"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
 )
 
@@ -66,6 +68,86 @@ func TestMain(m *testing.M) {
 	flag.Parse()
 	exitCode := m.Run()
 	os.Exit(exitCode)
+}
+
+func TestRouter_FinalizeSessionSticky_ReplacesModeMismatchedBinding(t *testing.T) {
+	store := sessionsticky.NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	router := &Router{sessionStickyStore: store}
+	key := "sticky:model-route:session"
+	prev := sessionsticky.Binding{ModelServer: "ms", Pod: "old-decode"}
+	_, err := store.Commit(t.Context(), key, prev, time.Minute)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx := &framework.Context{
+		PDGroup: &aiv1alpha1.PDGroup{},
+		PrefillPods: []*datastore.PodInfo{
+			datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "new-prefill"}}, ""),
+		},
+		DecodePods: []*datastore.PodInfo{
+			datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "new-decode"}}, ""),
+		},
+	}
+
+	router.finalizeSessionSticky(
+		c,
+		ctx,
+		&aiv1alpha1.SessionSticky{},
+		"session",
+		key,
+		prev,
+		true,
+		"ms",
+	)
+
+	got, ok := store.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, sessionsticky.Binding{
+		ModelServer: "ms",
+		Pod:         "new-decode",
+		PrefillPod:  "new-prefill",
+	}, got)
+}
+
+// TestRouter_FinalizeSessionSticky_CommitsPodWhileItIsUpdated commits the
+// selected pod while another goroutine replaces it, as the ModelServer
+// controller does; with -race it fails if the commit reads PodInfo.Pod without
+// the PodInfo lock.
+func TestRouter_FinalizeSessionSticky_CommitsPodWhileItIsUpdated(t *testing.T) {
+	store := sessionsticky.NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	router := &Router{sessionStickyStore: store}
+	key := "sticky:model-route:session"
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	podInfo := testutil.PodInfoWithEngine("pod-a", "default", "10.0.0.1", "")
+	ctx := &framework.Context{BestPods: []*datastore.PodInfo{podInfo}}
+
+	updated := make(chan struct{})
+	go func() {
+		defer close(updated)
+		podInfo.UpdatePod(podInfo.GetPod().DeepCopy(), "", nil)
+	}()
+	router.finalizeSessionSticky(
+		c,
+		ctx,
+		&aiv1alpha1.SessionSticky{},
+		"session",
+		key,
+		sessionsticky.Binding{},
+		false,
+		"ms",
+	)
+	<-updated
+
+	got, ok := store.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "pod-a"}, got)
 }
 
 func withMetricsEndpoint(handler http.Handler) http.Handler {
@@ -80,7 +162,7 @@ func withMetricsEndpoint(handler http.Handler) http.Handler {
 			fmt.Fprint(w, `{"data":[]}`)
 			return
 		}
-		if r.URL.Path != "/v1/chat/completions" {
+		if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -782,6 +864,78 @@ func TestRouter_HandlerFunc_AggregatedMode(t *testing.T) {
 	assert.Equal(t, float64(1), requestCounterValue(t, router, "test-model", "/v1/chat/completions", "200", "successful_request")-requestsBefore)
 }
 
+// TestRouter_HandlerFunc_MultiModalChat verifies that a chat request carrying
+// media reaches the model server with its content parts unchanged.
+func TestRouter_HandlerFunc_MultiModalChat(t *testing.T) {
+	content := []interface{}{
+		map[string]interface{}{"type": "text", "text": "Compare these images."},
+		map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "https://example.com/cat.png?size=large&fmt=png"}},
+		map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}},
+	}
+	var gotContent interface{}
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody map[string]interface{}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&reqBody))
+		assert.Equal(t, "test-model-base", reqBody["model"])
+		messages, ok := reqBody["messages"].([]interface{})
+		require.True(t, ok)
+		require.Len(t, messages, 1)
+		gotContent = messages[0].(map[string]interface{})["content"]
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"id":"mm-response"}`)
+	})
+	router, store, backend := setupTestRouter(t, backendHandler)
+	defer backend.Close()
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+	modelServer := &aiv1alpha1.ModelServer{
+		ObjectMeta: v1.ObjectMeta{Name: "ms-mm", Namespace: "default"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			Model:           func(s string) *string { return &s }("test-model-base"),
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+			InferenceEngine: "vLLM",
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-mm", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+	}
+	modelRoute := &aiv1alpha1.ModelRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "mr-mm", Namespace: "default"},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: "test-model",
+			Rules:     []*aiv1alpha1.Rule{{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "ms-mm"}}}},
+		},
+	}
+	store.AddOrUpdateModelServer(modelServer, sets.New(types.NamespacedName{Name: "pod-mm", Namespace: "default"}))
+	store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{modelServer})
+	store.AddOrUpdateModelRoute(modelRoute)
+
+	reqBody, err := json.Marshal(map[string]interface{}{
+		"model":    "test-model",
+		"messages": []interface{}{map[string]interface{}{"role": "user", "content": content}},
+	})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"id":"mm-response"`)
+	assert.Equal(t, content, gotContent)
+	prompt, ok := c.Get(PromptKey)
+	require.True(t, ok)
+	assert.True(t, prompt.(*common.ChatMessage).HasMultiModal())
+	assert.Equal(t, common.APIChatCompletions, prompt.(*common.ChatMessage).API)
+	chatRequest := prompt.(*common.ChatMessage).Request
+	require.NotNil(t, chatRequest, "a Chat Completions prompt keeps its request for rendering")
+	assert.Equal(t, content, chatRequest["messages"].([]interface{})[0].(map[string]interface{})["content"])
+}
+
 // TestRouter_HandlerFunc_UsesPerModelServerTransport verifies that when a
 // ModelServer has a per-ModelServer transport registered, the aggregated
 // forwarding path uses it instead of the shared default and still succeeds.
@@ -923,7 +1077,7 @@ func TestRouter_HandlerFunc_InferencePoolAccessLogDestination(t *testing.T) {
 		metrics.DestinationLabelValueNone,
 		metrics.BackendTypeInferencePool,
 		"default/pool",
-		"pool-model",
+		metrics.UnknownModel,
 	}
 	activeBefore := externalGaugeValue(t, &router.metrics.ActiveUpstreamRequests, activeLabels...)
 	done := make(chan struct{})
@@ -1633,7 +1787,7 @@ func TestForwardResponseWithUsageParser_OpenAIUsageEventForwarding(t *testing.T)
 			assert.Equal(t, tt.wantFinishReason, strings.Contains(w.Body.String(), `"finish_reason":"stop"`))
 			assert.Equal(t, tt.wantFinishReason, strings.Contains(w.Body.String(), `"content":"tail"`))
 			assert.Equal(t, 1, callbackCount)
-			assert.Equal(t, providers.TokenUsage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12}, got)
+			assert.Equal(t, providers.TokenUsage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12, PromptTokensReported: true}, got)
 		})
 	}
 }
@@ -1755,6 +1909,611 @@ func TestRouter_HandlerFunc_DisaggregatedMode(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `data: {"id":"decode-resp"}`)
 }
 
+// --- OpenAI Responses API (/v1/responses) end-to-end routing ---
+
+// responsesSSE builds a minimal Responses SSE stream ending in the given terminal
+// event. usageJSON is either "" or a leading-comma usage fragment.
+func responsesSSE(terminalEvent, usageJSON string) string {
+	return "event: response.created\n" +
+		`data: {"type":"response.created","response":{"id":"resp_1"}}` + "\n\n" +
+		"event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","delta":"OK"}` + "\n\n" +
+		"event: " + terminalEvent + "\n" +
+		`data: {"type":"` + terminalEvent + `","response":{"id":"resp_1"` + usageJSON + `}}` + "\n\n"
+}
+
+const responsesUsageJSON = `,"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}`
+
+// registerResponsesModelServer wires ModelRoute -> ModelServer -> one Pod, all
+// pointing at backendURL. A non-empty upstreamModel makes the ModelServer rewrite
+// the request model.
+func registerResponsesModelServer(t *testing.T, store datastore.Store, backendURL *url.URL, routeModel, upstreamModel string) {
+	t.Helper()
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+	spec := aiv1alpha1.ModelServerSpec{
+		WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+		InferenceEngine: "vLLM",
+	}
+	if upstreamModel != "" {
+		spec.Model = &upstreamModel
+	}
+	ms := &aiv1alpha1.ModelServer{ObjectMeta: v1.ObjectMeta{Name: "resp-ms", Namespace: "default"}, Spec: spec}
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pod", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+	}
+	mr := &aiv1alpha1.ModelRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-mr", Namespace: "default"},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: routeModel,
+			Rules:     []*aiv1alpha1.Rule{{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "resp-ms"}}}},
+		},
+	}
+	assert.NoError(t, store.AddOrUpdateModelServer(ms, sets.New(types.NamespacedName{Name: "resp-pod", Namespace: "default"})))
+	assert.NoError(t, store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+	assert.NoError(t, store.AddOrUpdateModelRoute(mr))
+}
+
+func outputTokenMetricValue(t *testing.T, router *Router, model, path string) float64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric)
+	go func() {
+		router.metrics.TokensTotal.Collect(ch)
+		close(ch)
+	}()
+	var value float64
+	for collected := range ch {
+		metric := &dto.Metric{}
+		if err := collected.Write(metric); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		labels := make(map[string]string, len(metric.Label))
+		for _, label := range metric.Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if labels[metrics.LabelModel] == model &&
+			labels[metrics.LabelPath] == path &&
+			labels[metrics.LabelTokenType] == metrics.TokenTypeOutput {
+			value += metric.GetCounter().GetValue()
+		}
+	}
+	return value
+}
+
+// doResponsesRequest runs a /v1/responses request through the full router handler
+// with an access-log context attached, and returns the recorder and context.
+func doResponsesRequest(t *testing.T, router *Router, body string) (*connectors.TestResponseRecorder, *accesslog.AccessLogContext) {
+	t.Helper()
+	w := connectors.CreateTestResponseRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	accessCtx := accesslog.NewAccessLogContext("responses-request", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "")
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+	router.HandlerFunc()(c)
+	return w, accessCtx
+}
+
+func TestRouter_HandlerFunc_Responses_AggregatedModelServer(t *testing.T) {
+	t.Run("non-streaming", func(t *testing.T) {
+		var seen map[string]interface{}
+		backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/responses", r.URL.Path)
+			raw, _ := io.ReadAll(r.Body)
+			assert.NoError(t, json.Unmarshal(raw, &seen))
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"resp_1","object":"response","status":"completed","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+		})
+		router, store, backend := setupTestRouter(t, backendHandler)
+		defer backend.Close()
+		backendURL, _ := url.Parse(backend.URL)
+		registerResponsesModelServer(t, store, backendURL, "responses-model", "")
+
+		w, accessCtx := doResponsesRequest(t, router, `{"model":"responses-model","input":"hi there","instructions":"be brief"}`)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"id":"resp_1"`)
+		assert.Equal(t, "responses-model", seen["model"], "model is not rewritten when ModelServer has no Model override")
+		assert.Equal(t, "hi there", seen["input"])
+		assert.Equal(t, "be brief", seen["instructions"])
+		assert.NotContains(t, seen, "include_usage")
+		assert.NotContains(t, seen, "stream_options")
+		assert.NotContains(t, seen, "max_tokens")
+		assert.Equal(t, 7, accessCtx.OutputTokens, "usage.output_tokens feeds output-token accounting")
+	})
+
+	streamingCases := []struct {
+		name       string
+		terminal   string
+		usageJSON  string
+		wantOutput int
+	}{
+		{"response.completed with usage", "response.completed", responsesUsageJSON, 7},
+		{"response.incomplete with usage", "response.incomplete", responsesUsageJSON, 7},
+		{"response.failed with usage", "response.failed", responsesUsageJSON, 7},
+		{"terminal event without usage is not fabricated", "response.completed", "", 0},
+	}
+	for _, tc := range streamingCases {
+		t.Run("streaming/"+tc.name, func(t *testing.T) {
+			body := responsesSSE(tc.terminal, tc.usageJSON)
+			var seen map[string]interface{}
+			backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v1/responses", r.URL.Path)
+				raw, _ := io.ReadAll(r.Body)
+				assert.NoError(t, json.Unmarshal(raw, &seen))
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, body)
+			})
+			router, store, backend := setupTestRouter(t, backendHandler)
+			defer backend.Close()
+			backendURL, _ := url.Parse(backend.URL)
+			registerResponsesModelServer(t, store, backendURL, "responses-model", "")
+
+			w, accessCtx := doResponsesRequest(t, router, `{"model":"responses-model","input":"hi","stream":true}`)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, true, seen["stream"], "streaming flag is forwarded unchanged")
+			assert.NotContains(t, seen, "stream_options")
+			// SSE forwarded verbatim, no data: [DONE] required or added.
+			assert.Equal(t, body, w.Body.String())
+			assert.NotContains(t, w.Body.String(), "[DONE]")
+			assert.Contains(t, w.Body.String(), "event: "+tc.terminal)
+			assert.Equal(t, tc.wantOutput, accessCtx.OutputTokens)
+		})
+	}
+}
+
+func TestRouter_HandlerFunc_Responses_InferencePool(t *testing.T) {
+	setup := func(t *testing.T, backendHandler http.Handler) (*Router, *httptest.Server) {
+		t.Helper()
+		router, store, backend := setupTestRouter(t, backendHandler)
+		backendURL, _ := url.Parse(backend.URL)
+		backendPort, _ := strconv.Atoi(backendURL.Port())
+		pool := &inferencev1.InferencePool{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-pool", Namespace: "default"},
+			Spec: inferencev1.InferencePoolSpec{
+				TargetPorts: []inferencev1.Port{{Number: inferencev1.PortNumber(backendPort)}},
+				Selector: inferencev1.LabelSelector{MatchLabels: map[inferencev1.LabelKey]inferencev1.LabelValue{
+					"app": "resp-pool",
+				}},
+				EndpointPickerRef: inferencev1.EndpointPickerRef{Name: "picker"},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-pool-pod", Namespace: "default", Labels: map[string]string{"app": "resp-pool"}},
+			Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+		}
+		pathType := gatewayv1.PathMatchPathPrefix
+		prefix := "/v1"
+		parentKind := gatewayv1.Kind("Gateway")
+		backendGroup := inferencePoolBackendGroup
+		backendKind := inferencePoolBackendKind
+		route := &gatewayv1.HTTPRoute{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-pool-route", Namespace: "default"},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Kind: &parentKind}}},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &prefix}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{
+						Group: &backendGroup, Kind: &backendKind, Name: "resp-pool",
+					}}}},
+				}},
+			},
+		}
+		assert.NoError(t, store.AddOrUpdateInferencePool(pool))
+		assert.NoError(t, store.AddOrUpdatePod(pod, nil))
+		assert.NoError(t, store.AddOrUpdateHTTPRoute(route))
+		return router, backend
+	}
+
+	runInferencePoolRequest := func(t *testing.T, router *Router, body string) (*connectors.TestResponseRecorder, *accesslog.AccessLogContext) {
+		t.Helper()
+		w := connectors.CreateTestResponseRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(GatewayKey, "default/gw")
+		accessCtx := accesslog.NewAccessLogContext("resp-pool", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "")
+		c.Set(accesslog.AccessLogContextKey, accessCtx)
+		router.HandlerFunc()(c)
+		return w, accessCtx
+	}
+
+	t.Run("non-streaming", func(t *testing.T) {
+		var seen map[string]interface{}
+		router, backend := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/responses", r.URL.Path)
+			raw, _ := io.ReadAll(r.Body)
+			assert.NoError(t, json.Unmarshal(raw, &seen))
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"resp_1","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+		}))
+		defer backend.Close()
+
+		w, accessCtx := runInferencePoolRequest(t, router, `{"model":"pool-model","input":"hi"}`)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"id":"resp_1"`)
+		assert.Equal(t, "pool-model", seen["model"], "InferencePool routing does not rewrite the model")
+		assert.NotContains(t, seen, "include_usage")
+		assert.Equal(t, 7, accessCtx.OutputTokens)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		body := responsesSSE("response.completed", responsesUsageJSON)
+		router, backend := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, body)
+		}))
+		defer backend.Close()
+
+		w, accessCtx := runInferencePoolRequest(t, router, `{"model":"pool-model","input":"hi","stream":true}`)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, body, w.Body.String())
+		assert.NotContains(t, w.Body.String(), "[DONE]")
+		assert.Equal(t, 7, accessCtx.OutputTokens)
+	})
+}
+
+// TestRouter_HandlerFunc_Responses_InferencePool_URLRewrite covers the review concern that
+// an HTTPRoute URLRewrite filter changes req.URL.Path before the response is parsed, which
+// could make a "/v1/responses" request no longer be recognized as Responses API. The backend
+// here receives the rewritten path, but the response must still be parsed as Responses (SSE
+// forwarded without requiring "data: [DONE]", usage.output_tokens reaching the access log).
+func TestRouter_HandlerFunc_Responses_InferencePool_URLRewrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := responsesSSE("response.completed", responsesUsageJSON)
+	var receivedPath string
+	// Built directly rather than via setupTestRouter: its withMetricsEndpoint test
+	// wrapper only forwards exact "/v1/chat/completions" or "/v1/responses" paths to
+	// the real handler, which would swallow the deliberately-rewritten backend path
+	// this test needs to observe.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, body)
+	}))
+	defer backend.Close()
+	store := datastore.New()
+	router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+	pool := &inferencev1.InferencePool{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pool-rewrite", Namespace: "default"},
+		Spec: inferencev1.InferencePoolSpec{
+			TargetPorts: []inferencev1.Port{{Number: inferencev1.PortNumber(backendPort)}},
+			Selector: inferencev1.LabelSelector{MatchLabels: map[inferencev1.LabelKey]inferencev1.LabelValue{
+				"app": "resp-pool-rewrite",
+			}},
+			EndpointPickerRef: inferencev1.EndpointPickerRef{Name: "picker"},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pool-rewrite-pod", Namespace: "default", Labels: map[string]string{"app": "resp-pool-rewrite"}},
+		Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+	}
+	pathType := gatewayv1.PathMatchPathPrefix
+	prefix := "/v1"
+	parentKind := gatewayv1.Kind("Gateway")
+	backendGroup := inferencePoolBackendGroup
+	backendKind := inferencePoolBackendKind
+	rewriteType := gatewayv1.FullPathHTTPPathModifier
+	rewrittenPath := "/backend/rewritten-path"
+	route := &gatewayv1.HTTPRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pool-rewrite-route", Namespace: "default"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Kind: &parentKind}}},
+			Rules: []gatewayv1.HTTPRouteRule{{
+				Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &prefix}}},
+				Filters: []gatewayv1.HTTPRouteFilter{{
+					Type: gatewayv1.HTTPRouteFilterURLRewrite,
+					URLRewrite: &gatewayv1.HTTPURLRewriteFilter{
+						Path: &gatewayv1.HTTPPathModifier{Type: rewriteType, ReplaceFullPath: &rewrittenPath},
+					},
+				}},
+				BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{
+					Group: &backendGroup, Kind: &backendKind, Name: "resp-pool-rewrite",
+				}}}},
+			}},
+		},
+	}
+	assert.NoError(t, store.AddOrUpdateInferencePool(pool))
+	assert.NoError(t, store.AddOrUpdatePod(pod, nil))
+	assert.NoError(t, store.AddOrUpdateHTTPRoute(route))
+
+	w := connectors.CreateTestResponseRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"pool-model","input":"hi","stream":true}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(GatewayKey, "default/gw")
+	accessCtx := accesslog.NewAccessLogContext("resp-pool-rewrite", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "")
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, rewrittenPath, receivedPath, "the backend must receive the rewritten path")
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, body, w.Body.String(), "Responses SSE is still forwarded verbatim despite the rewritten backend path")
+	assert.NotContains(t, w.Body.String(), "[DONE]")
+	assert.Equal(t, 7, accessCtx.OutputTokens, "usage.output_tokens must still be parsed as Responses usage")
+}
+
+// TestRouter_HandlerFunc_Responses_InferencePool_URLRewrite_CustomPublicPath covers the
+// opposite URLRewrite direction from the test above: a custom public path (e.g.
+// /llm/v1/responses) rewritten by an HTTPRoute to the canonical upstream path
+// "/v1/responses". The original client-facing path alone no longer identifies this as
+// a Responses request, so the response parser selection must also recognize the
+// rewritten path once it matches "/v1/responses".
+func TestRouter_HandlerFunc_Responses_InferencePool_URLRewrite_CustomPublicPath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := responsesSSE("response.completed", responsesUsageJSON)
+	var receivedPath string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, body)
+	}))
+	defer backend.Close()
+	store := datastore.New()
+	router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+	pool := &inferencev1.InferencePool{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pool-rewrite-custom", Namespace: "default"},
+		Spec: inferencev1.InferencePoolSpec{
+			TargetPorts: []inferencev1.Port{{Number: inferencev1.PortNumber(backendPort)}},
+			Selector: inferencev1.LabelSelector{MatchLabels: map[inferencev1.LabelKey]inferencev1.LabelValue{
+				"app": "resp-pool-rewrite-custom",
+			}},
+			EndpointPickerRef: inferencev1.EndpointPickerRef{Name: "picker"},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pool-rewrite-custom-pod", Namespace: "default", Labels: map[string]string{"app": "resp-pool-rewrite-custom"}},
+		Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+	}
+	pathType := gatewayv1.PathMatchPathPrefix
+	prefix := "/llm/v1"
+	parentKind := gatewayv1.Kind("Gateway")
+	backendGroup := inferencePoolBackendGroup
+	backendKind := inferencePoolBackendKind
+	rewriteType := gatewayv1.FullPathHTTPPathModifier
+	rewrittenPath := "/v1/responses"
+	route := &gatewayv1.HTTPRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "resp-pool-rewrite-custom-route", Namespace: "default"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Kind: &parentKind}}},
+			Rules: []gatewayv1.HTTPRouteRule{{
+				Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &prefix}}},
+				Filters: []gatewayv1.HTTPRouteFilter{{
+					Type: gatewayv1.HTTPRouteFilterURLRewrite,
+					URLRewrite: &gatewayv1.HTTPURLRewriteFilter{
+						Path: &gatewayv1.HTTPPathModifier{Type: rewriteType, ReplaceFullPath: &rewrittenPath},
+					},
+				}},
+				BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{
+					Group: &backendGroup, Kind: &backendKind, Name: "resp-pool-rewrite-custom",
+				}}}},
+			}},
+		},
+	}
+	assert.NoError(t, store.AddOrUpdateInferencePool(pool))
+	assert.NoError(t, store.AddOrUpdatePod(pod, nil))
+	assert.NoError(t, store.AddOrUpdateHTTPRoute(route))
+
+	w := connectors.CreateTestResponseRecorder()
+	c, _ := gin.CreateTestContext(w)
+	// The public path is custom; the HTTPRoute above rewrites it to canonical /v1/responses.
+	c.Request, _ = http.NewRequest(http.MethodPost, "/llm/v1/responses", bytes.NewBufferString(`{"model":"pool-model","input":"hi","stream":true}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(GatewayKey, "default/gw")
+	accessCtx := accesslog.NewAccessLogContext("resp-pool-rewrite-custom", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "")
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, rewrittenPath, receivedPath, "the backend must receive the rewritten canonical path")
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, body, w.Body.String(), "Responses SSE is still forwarded verbatim despite the custom public path")
+	assert.NotContains(t, w.Body.String(), "[DONE]")
+	assert.Equal(t, 7, accessCtx.OutputTokens, "usage.output_tokens must be parsed as Responses usage "+
+		"even though the original public path was custom")
+}
+
+func TestRouter_HandlerFunc_Responses_Disaggregated(t *testing.T) {
+	setup := func(t *testing.T, backendHandler http.Handler) (*Router, datastore.Store, *httptest.Server) {
+		t.Helper()
+		router, store, backend := setupTestRouter(t, backendHandler)
+		backendURL, _ := url.Parse(backend.URL)
+		backendIP := backendURL.Hostname()
+		backendPort, _ := strconv.Atoi(backendURL.Port())
+		ms := &aiv1alpha1.ModelServer{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-pd-ms", Namespace: "default"},
+			Spec: aiv1alpha1.ModelServerSpec{
+				Model:           func(s string) *string { return &s }("backend-model"),
+				WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+				InferenceEngine: "vLLM",
+				WorkloadSelector: &aiv1alpha1.WorkloadSelector{PDGroup: &aiv1alpha1.PDGroup{
+					GroupKey:      "group",
+					DecodeLabels:  map[string]string{"app": "decode"},
+					PrefillLabels: map[string]string{"app": "prefill"},
+				}},
+			},
+		}
+		decodePod := &corev1.Pod{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-decode", Namespace: "default", Labels: map[string]string{"app": "decode", "group": "g"}},
+			Status:     corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning},
+		}
+		prefillPod := &corev1.Pod{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-prefill", Namespace: "default", Labels: map[string]string{"app": "prefill", "group": "g"}},
+			Status:     corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning},
+		}
+		mr := &aiv1alpha1.ModelRoute{
+			ObjectMeta: v1.ObjectMeta{Name: "resp-pd-mr", Namespace: "default"},
+			Spec: aiv1alpha1.ModelRouteSpec{
+				ModelName: "responses-pd-model",
+				Rules:     []*aiv1alpha1.Rule{{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "resp-pd-ms"}}}},
+			},
+		}
+		store.AddOrUpdateModelServer(ms, sets.New(
+			types.NamespacedName{Name: "resp-decode", Namespace: "default"},
+			types.NamespacedName{Name: "resp-prefill", Namespace: "default"},
+		))
+		store.AddOrUpdatePod(decodePod, []*aiv1alpha1.ModelServer{ms})
+		store.AddOrUpdatePod(prefillPod, []*aiv1alpha1.ModelServer{ms})
+		store.AddOrUpdateModelRoute(mr)
+		return router, store, backend
+	}
+
+	t.Run("streaming", func(t *testing.T) {
+		var prefill, decode map[string]interface{}
+		decodeSSE := responsesSSE("response.completed", responsesUsageJSON)
+		router, _, backend := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/responses", r.URL.Path)
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]interface{}
+			assert.NoError(t, json.Unmarshal(raw, &body))
+			if body["max_output_tokens"] == float64(1) {
+				prefill = body
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"prefill"}`)
+				return
+			}
+			decode = body
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, decodeSSE)
+		}))
+		defer backend.Close()
+
+		before := outputTokenMetricValue(t, router, "responses-pd-model", "/v1/responses")
+
+		w := connectors.CreateTestResponseRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"responses-pd-model","input":"hi","stream":true}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		accessCtx := accesslog.NewAccessLogContext("responses-pd-request", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "")
+		c.Set(accesslog.AccessLogContextKey, accessCtx)
+		router.HandlerFunc()(c)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		// prefill: protocol-correct one-token cap, no Chat Completions fields.
+		assert.Equal(t, float64(1), prefill["max_output_tokens"])
+		assert.NotContains(t, prefill, "max_tokens")
+		assert.NotContains(t, prefill, "max_completion_tokens")
+		assert.NotContains(t, prefill, "stream")
+		assert.NotContains(t, prefill, "stream_options")
+		assert.Equal(t, "backend-model", prefill["model"])
+		// decode: no Chat Completions usage fields, opaque input preserved.
+		assert.NotContains(t, decode, "include_usage")
+		assert.NotContains(t, decode, "stream_options")
+		assert.Equal(t, "hi", decode["input"])
+		assert.Equal(t, "backend-model", decode["model"])
+		// client-visible SSE forwarded verbatim.
+		assert.Equal(t, decodeSSE, w.Body.String())
+		assert.NotContains(t, w.Body.String(), "[DONE]")
+		// output_tokens from the terminal event reaches decoder output-token accounting.
+		assert.Equal(t, float64(7), outputTokenMetricValue(t, router, "responses-pd-model", "/v1/responses")-before)
+	})
+
+	t.Run("non-streaming", func(t *testing.T) {
+		var prefill, decode map[string]interface{}
+		router, _, backend := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]interface{}
+			assert.NoError(t, json.Unmarshal(raw, &body))
+			w.Header().Set("Content-Type", "application/json")
+			if body["max_output_tokens"] == float64(1) {
+				prefill = body
+				fmt.Fprint(w, `{"id":"prefill"}`)
+				return
+			}
+			decode = body
+			fmt.Fprint(w, `{"id":"resp_1","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+		}))
+		defer backend.Close()
+
+		before := outputTokenMetricValue(t, router, "responses-pd-model", "/v1/responses")
+		w, _ := doResponsesRequest(t, router, `{"model":"responses-pd-model","input":"hi","max_output_tokens":64}`)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"id":"resp_1"`)
+		assert.Equal(t, float64(1), prefill["max_output_tokens"])
+		assert.NotContains(t, prefill, "max_tokens")
+		assert.NotContains(t, decode, "include_usage")
+		assert.Equal(t, float64(64), decode["max_output_tokens"], "decode keeps the client's output cap")
+		assert.Equal(t, float64(7), outputTokenMetricValue(t, router, "responses-pd-model", "/v1/responses")-before)
+	})
+}
+
+func TestRouter_HandlerFunc_Responses_ModelRewrite(t *testing.T) {
+	var seen map[string]interface{}
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		assert.NoError(t, json.Unmarshal(raw, &seen))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"resp_1","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+	})
+	router, store, backend := setupTestRouter(t, backendHandler)
+	defer backend.Close()
+	backendURL, _ := url.Parse(backend.URL)
+	registerResponsesModelServer(t, store, backendURL, "responses-model", "backend-model")
+
+	body := `{"model":"responses-model","input":"hi","instructions":"brief","previous_response_id":"resp_prev","tools":[{"type":"web_search"}]}`
+	w, accessCtx := doResponsesRequest(t, router, body)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "backend-model", seen["model"], "model is rewritten to the ModelServer's Model")
+	assert.Equal(t, "hi", seen["input"])
+	assert.Equal(t, "brief", seen["instructions"])
+	assert.Equal(t, "resp_prev", seen["previous_response_id"])
+	assert.Equal(t, []interface{}{map[string]interface{}{"type": "web_search"}}, seen["tools"])
+	assert.NotContains(t, seen, "include_usage")
+	assert.NotContains(t, seen, "stream_options")
+	assert.NotContains(t, seen, "max_tokens")
+	assert.Equal(t, 7, accessCtx.OutputTokens)
+}
+
+func TestRouter_HandlerFunc_Responses_PreservesOpaqueFields(t *testing.T) {
+	reqBody := `{"model":"responses-model","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],` +
+		`"instructions":"be brief","previous_response_id":"resp_prev",` +
+		`"tools":[{"type":"function","name":"lookup"}],"metadata":{"trace":"abc"},` +
+		`"reasoning":{"effort":"high"}}`
+
+	var rawSeen []byte
+	var seen map[string]interface{}
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawSeen, _ = io.ReadAll(r.Body)
+		assert.NoError(t, json.Unmarshal(rawSeen, &seen))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"resp_1","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+	})
+	router, store, backend := setupTestRouter(t, backendHandler)
+	defer backend.Close()
+	backendURL, _ := url.Parse(backend.URL)
+	registerResponsesModelServer(t, store, backendURL, "responses-model", "") // no rewrite
+
+	w, _ := doResponsesRequest(t, router, reqBody)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	// No model rewrite -> all fields preserved (key order may differ after re-marshalling).
+	assert.JSONEq(t, reqBody, string(rawSeen))
+	// Representative Responses fields survive and are not converted to Chat Completions fields.
+	assert.Contains(t, seen, "input")
+	assert.Equal(t, "be brief", seen["instructions"])
+	assert.Equal(t, "resp_prev", seen["previous_response_id"])
+	assert.Contains(t, seen, "tools")
+	assert.Equal(t, map[string]interface{}{"trace": "abc"}, seen["metadata"])
+	assert.Equal(t, map[string]interface{}{"effort": "high"}, seen["reasoning"])
+	for _, cc := range []string{"stream_options", "include_usage", "max_tokens", "max_completion_tokens", "messages"} {
+		assert.NotContains(t, seen, cc)
+	}
+}
+
 func TestRouter_HandlerFunc_ModelNotFound(t *testing.T) {
 	router, _, backend := setupTestRouter(t, nil)
 	defer backend.Close()
@@ -1845,6 +2604,12 @@ func TestRequestFinishReason(t *testing.T) {
 			explicitReason: "pod_discovery",
 			expectedReason: "pod_discovery",
 		},
+		{
+			name:           "client cancellation",
+			status:         clientCancelledStatusCode,
+			explicitReason: clientCancelledFinishReason,
+			expectedReason: clientCancelledFinishReason,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1912,7 +2677,7 @@ func TestRouter_HandlerFunc_BackendUnavailable(t *testing.T) {
 			addModelServer:   true,
 			addPod:           true,
 			expectedStatus:   http.StatusServiceUnavailable,
-			expectedResponse: "request to all pods failed",
+			expectedResponse: "upstream unavailable",
 			expectedReason:   "proxy",
 		},
 	}
@@ -1921,6 +2686,7 @@ func TestRouter_HandlerFunc_BackendUnavailable(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			backendHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, "upstream unavailable")
 			})
 			router, store, backend := setupTestRouter(t, backendHandler)
 			defer backend.Close()
@@ -2072,7 +2838,7 @@ func TestRouter_HandlerFunc_InferencePoolPodDiscovery(t *testing.T) {
 			}
 
 			requestsBefore := requestCounterValue(
-				t, router, metrics.UnknownModel, "/custom",
+				t, router, metrics.UnknownModel, "/",
 				strconv.Itoa(tt.expectedStatus), tt.expectedReason,
 			)
 			w := httptest.NewRecorder()
@@ -2089,7 +2855,7 @@ func TestRouter_HandlerFunc_InferencePoolPodDiscovery(t *testing.T) {
 			assert.Equal(t, tt.expectedStatus, w.Code)
 			assert.Contains(t, w.Body.String(), tt.expectedResponse)
 			assert.Equal(t, float64(1), requestCounterValue(
-				t, router, metrics.UnknownModel, "/custom",
+				t, router, metrics.UnknownModel, "/",
 				strconv.Itoa(tt.expectedStatus), tt.expectedReason,
 			)-requestsBefore)
 		})
@@ -2132,7 +2898,7 @@ func TestRouter_HandlerFunc_AllZeroHTTPRouteBackendWeights(t *testing.T) {
 	assert.NoError(t, store.AddOrUpdateHTTPRoute(httpRoute))
 
 	requestsBefore := requestCounterValue(
-		t, router, metrics.UnknownModel, "/custom", "503", "inference_pool_selection",
+		t, router, metrics.UnknownModel, "/", "503", "inference_pool_selection",
 	)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -2148,7 +2914,7 @@ func TestRouter_HandlerFunc_AllZeroHTTPRouteBackendWeights(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "matched HTTPRoute default/route-all-zero has no eligible InferencePool backend")
 	assert.NotContains(t, w.Body.String(), "route not found")
 	assert.Equal(t, float64(1), requestCounterValue(
-		t, router, metrics.UnknownModel, "/custom", "503", "inference_pool_selection",
+		t, router, metrics.UnknownModel, "/", "503", "inference_pool_selection",
 	)-requestsBefore)
 }
 
@@ -2226,8 +2992,9 @@ func TestRouter_HandlerFunc_ScheduleFailure(t *testing.T) {
 	// 4. Execute handler
 	router.HandlerFunc()(c)
 
-	// 5. Assertions
-	assert.Equal(t, http.StatusBadRequest, w.Code)
+	// 5. Assertions: every pod is saturated, which is a capacity problem on the
+	// server side, so the client gets a retryable 503 rather than a 400.
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	assert.Contains(t, w.Body.String(), "can't schedule to target pod")
 }
 
@@ -2578,6 +3345,411 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	assert.Equal(t, http.StatusOK, accessCtx.UpstreamStatusCode)
 }
 
+type cancellationRetryRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f cancellationRetryRoundTripper) RoundTrip(
+	req *http.Request,
+) (*http.Response, error) {
+	return f(req)
+}
+
+type countingPodFlightAccountingStore struct {
+	datastore.Store
+	incrCalls atomic.Int32
+	decrCalls atomic.Int32
+}
+
+func (s *countingPodFlightAccountingStore) IncrPodOnFlightRequests(
+	_ types.NamespacedName,
+) {
+	s.incrCalls.Add(1)
+}
+
+func (s *countingPodFlightAccountingStore) DecrPodOnFlightRequests(
+	_ types.NamespacedName,
+) {
+	s.decrCalls.Add(1)
+}
+
+type noOpPodFlightAccountingStore struct {
+	datastore.Store
+}
+
+func newCancellationTestPods() (*datastore.PodInfo, *datastore.PodInfo) {
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.2"},
+	}
+
+	return &datastore.PodInfo{Pod: pod1}, &datastore.PodInfo{Pod: pod2}
+}
+
+func newCancellationTestRequest(
+	t *testing.T,
+	requestCtx context.Context,
+	target string,
+) (*gin.Context, *httptest.ResponseRecorder, *http.Request) {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		target,
+		bytes.NewBufferString(`{"model":"test-model"}`),
+	)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	return c, w, req
+}
+
+func TestRouter_Proxy_DoesNotRetryAfterClientCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	flightStore := &countingPodFlightAccountingStore{
+		Store: store,
+	}
+	router.store = flightStore
+
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.2"},
+	}
+
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{
+			{Pod: pod1},
+			{Pod: pod2},
+		},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"http://router/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"test-model"}`),
+	)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	var attempts atomic.Int32
+	var activeContextRequests atomic.Int32
+
+	rt := cancellationRetryRoundTripper(
+		func(req *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+
+			activeContextRequests.Add(1)
+			cancelRequest()
+			return nil, req.Context().Err()
+		},
+	)
+
+	err = router.proxy(
+		c,
+		req,
+		ctx,
+		false,
+		8000,
+		2*time.Second,
+		rt,
+		nil,
+	)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(1), attempts.Load())
+	assert.Equal(t, int32(1), activeContextRequests.Load())
+	assert.Equal(t, int32(1), flightStore.incrCalls.Load())
+	assert.Equal(t, int32(1), flightStore.decrCalls.Load())
+	assert.Empty(t, w.Body.String())
+}
+
+func TestRouter_Proxy_RetriesWhenUpstreamReturnsContextCanceled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	flightStore := &countingPodFlightAccountingStore{
+		Store: store,
+	}
+	router.store = flightStore
+
+	info1, info2 := newCancellationTestPods()
+
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"http://router/v1/chat/completions",
+	)
+
+	var attempts atomic.Int32
+	var activeContextRequests atomic.Int32
+
+	rt := cancellationRetryRoundTripper(
+		func(req *http.Request) (*http.Response, error) {
+			attempt := attempts.Add(1)
+
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			activeContextRequests.Add(1)
+
+			if attempt == 1 {
+				return nil, context.Canceled
+			}
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewBufferString(`{"id":"retry-ok"}`)),
+				Request:    req,
+			}, nil
+		},
+	)
+
+	err := router.proxy(
+		c,
+		req,
+		ctx,
+		false,
+		8000,
+		2*time.Second,
+		rt,
+		nil,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, int32(2), activeContextRequests.Load())
+	assert.Equal(t, int32(2), flightStore.incrCalls.Load())
+	assert.Equal(t, int32(2), flightStore.decrCalls.Load())
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "retry-ok")
+	assert.NoError(t, requestCtx.Err())
+}
+
+func TestRouter_Proxy_RetriesAfterUpstreamTimeout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	flightStore := &countingPodFlightAccountingStore{Store: store}
+	router.store = flightStore
+
+	info1, info2 := newCancellationTestPods()
+
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"http://router/v1/chat/completions",
+	)
+
+	var attempts atomic.Int32
+	var activeContextRequests atomic.Int32
+
+	rt := cancellationRetryRoundTripper(
+		func(req *http.Request) (*http.Response, error) {
+			attempt := attempts.Add(1)
+
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			activeContextRequests.Add(1)
+
+			if attempt == 1 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewBufferString(`{"id":"retry-ok"}`)),
+				Request:    req,
+			}, nil
+		},
+	)
+
+	err := router.proxy(
+		c,
+		req,
+		ctx,
+		false,
+		8000,
+		100*time.Millisecond,
+		rt,
+		nil,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, int32(2), activeContextRequests.Load())
+	assert.Equal(t, int32(2), flightStore.incrCalls.Load())
+	assert.Equal(t, int32(2), flightStore.decrCalls.Load())
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "retry-ok")
+	assert.NoError(t, requestCtx.Err())
+}
+
+func TestRouter_Proxy_DoesNotAttemptWhenClientAlreadyCancelled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	flightStore := &countingPodFlightAccountingStore{Store: store}
+	router.store = flightStore
+
+	info1, info2 := newCancellationTestPods()
+
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	cancelRequest()
+
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"http://router/v1/chat/completions",
+	)
+
+	var attempts atomic.Int32
+	rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return nil, fmt.Errorf("RoundTrip should not be called")
+	})
+
+	err := router.proxy(c, req, ctx, false, 8000, 2*time.Second, rt, nil)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), attempts.Load())
+	assert.Equal(t, int32(0), flightStore.incrCalls.Load())
+	assert.Equal(t, int32(0), flightStore.decrCalls.Load())
+	assert.Empty(t, w.Body.String())
+}
+
+func TestRouter_Proxy_ReturnsCancellationWhenLastPodFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	flightStore := &countingPodFlightAccountingStore{Store: store}
+	router.store = flightStore
+
+	info1, info2 := newCancellationTestPods()
+
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"http://router/v1/chat/completions",
+	)
+
+	var attempts atomic.Int32
+	var activeContextRequests atomic.Int32
+
+	rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempt := attempts.Add(1)
+
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		activeContextRequests.Add(1)
+
+		if attempt == 2 {
+			cancelRequest()
+			return nil, fmt.Errorf("upstream transport failure")
+		}
+
+		return nil, fmt.Errorf("upstream temporary failure")
+	})
+
+	err := router.proxy(
+		c,
+		req,
+		ctx,
+		false,
+		8000,
+		2*time.Second,
+		rt,
+		nil,
+	)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, int32(2), activeContextRequests.Load())
+	assert.Equal(t, int32(2), flightStore.incrCalls.Load())
+	assert.Equal(t, int32(2), flightStore.decrCalls.Load())
+	assert.Empty(t, w.Body.String())
+}
+
 func TestRouter_HandlerFunc_ListModels(t *testing.T) {
 	router, store, backend := setupTestRouter(t, nil)
 	defer backend.Close()
@@ -2680,6 +3852,19 @@ func parseBool(str string) (bool, error) {
 	return false, &strconv.NumError{Func: "ParseBool", Num: str, Err: strconv.ErrSyntax}
 }
 
+type cancelOnStatusWriter struct {
+	gin.ResponseWriter
+	statusCode int
+	cancel     context.CancelFunc
+}
+
+func (w *cancelOnStatusWriter) WriteHeader(code int) {
+	w.ResponseWriter.WriteHeader(code)
+	if code == w.statusCode {
+		w.cancel()
+	}
+}
+
 // setupFairnessTestRouter creates a Router wired to a real datastore and a mock
 // HTTP backend.  It populates the store with a ModelServer, Pod, and ModelRoute
 // so that doLoadbalance can find a target pod whose IP/port matches the mock
@@ -2719,6 +3904,424 @@ func setupFairnessTestRouter(t *testing.T, backendHandler http.Handler) (*Router
 	store.AddOrUpdateModelRoute(modelRoute)
 
 	return router, store, backend
+}
+
+func TestRouter_HandlerFunc_DoesNotReclassifyUpstreamFailureAfterClientCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router, store, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
+	backend.Close()
+
+	previousFairness := EnableFairnessScheduling
+	previousSessionBoost := EnableSessionBoost
+	EnableFairnessScheduling = false
+	EnableSessionBoost = false
+	defer func() {
+		EnableFairnessScheduling = previousFairness
+		EnableSessionBoost = previousSessionBoost
+	}()
+
+	metricModel := metrics.UnknownModel
+	if store.HasModel("fair-model") {
+		metricModel = "fair-model"
+	}
+
+	statusCode := strconv.Itoa(http.StatusServiceUnavailable)
+	requestsBefore := requestCounterValue(
+		t,
+		router,
+		metricModel,
+		"/v1/chat/completions",
+		statusCode,
+		"proxy",
+	)
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"http://router/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"trigger upstream failure"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+	c.Writer = &cancelOnStatusWriter{
+		ResponseWriter: c.Writer,
+		statusCode:     http.StatusServiceUnavailable,
+		cancel:         cancelRequest,
+	}
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"req-upstream-failure-after-disconnect",
+		http.MethodPost,
+		"/v1/chat/completions",
+		"HTTP/1.1",
+		"fair-model",
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	router.HandlerFunc()(c)
+
+	require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Contains(t, w.Body.String(), "request to all pods failed")
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, "proxy", reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, "proxy", accessCtx.Error.Type)
+
+	requestsAfter := requestCounterValue(
+		t,
+		router,
+		metricModel,
+		"/v1/chat/completions",
+		statusCode,
+		"proxy",
+	)
+	assert.Equal(t, requestsBefore+1, requestsAfter)
+}
+
+func TestRouter_HandlerFunc_ClientCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendStarted := make(chan struct{}, 1)
+	releaseBackend := make(chan struct{})
+
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case backendStarted <- struct{}{}:
+		default:
+		}
+
+		<-releaseBackend
+	})
+
+	router, store, backend := setupFairnessTestRouter(t, backendHandler)
+	defer backend.Close()
+	defer close(releaseBackend)
+
+	previousFairness := EnableFairnessScheduling
+	previousSessionBoost := EnableSessionBoost
+
+	EnableFairnessScheduling = false
+	EnableSessionBoost = false
+
+	defer func() {
+		EnableFairnessScheduling = previousFairness
+		EnableSessionBoost = previousSessionBoost
+	}()
+
+	metricModel := metrics.UnknownModel
+	if store.HasModel("fair-model") {
+		metricModel = "fair-model"
+	}
+
+	statusCode := strconv.Itoa(clientCancelledStatusCode)
+	requestsBefore := requestCounterValue(
+		t,
+		router,
+		metricModel,
+		"/v1/chat/completions",
+		statusCode,
+		clientCancelledFinishReason,
+	)
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"http://router/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"hello cancellation"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"req-client-cancellation",
+		http.MethodPost,
+		"/v1/chat/completions",
+		"HTTP/1.1",
+		"fair-model",
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	handlerDone := make(chan struct{})
+
+	go func() {
+		router.HandlerFunc()(c)
+		close(handlerDone)
+	}()
+	select {
+	case <-backendStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the upstream backend request")
+	}
+
+	cancelRequest()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return after client cancellation")
+	}
+
+	require.Equal(t, clientCancelledStatusCode, c.Writer.Status())
+	c.Writer.WriteHeaderNow()
+
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+	assert.Empty(t, w.Body.String())
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+
+	requestsAfter := requestCounterValue(
+		t,
+		router,
+		metricModel,
+		"/v1/chat/completions",
+		statusCode,
+		clientCancelledFinishReason,
+	)
+
+	assert.Equal(t, requestsBefore+1, requestsAfter)
+}
+
+func TestRouter_HandlerFunc_FairnessQueueClientCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router, store, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
+	defer backend.Close()
+
+	previousFairness := EnableFairnessScheduling
+	previousSessionBoost := EnableSessionBoost
+	EnableFairnessScheduling = true
+	EnableSessionBoost = false
+	defer func() {
+		EnableFairnessScheduling = previousFairness
+		EnableSessionBoost = previousSessionBoost
+	}()
+
+	enqueued := make(chan struct{}, 1)
+	router.store = &signalingBlockingEnqueueStore{
+		Store:    store,
+		enqueued: enqueued,
+	}
+	router.queueTimeout = 10 * time.Second
+
+	before := requestCounterValue(
+		t,
+		router,
+		"fair-model",
+		"/v1/chat/completions",
+		strconv.Itoa(clientCancelledStatusCode),
+		clientCancelledFinishReason,
+	)
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"http://router/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"hi"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"req-fairness-client-cancellation",
+		http.MethodPost,
+		"/v1/chat/completions",
+		"HTTP/1.1",
+		"fair-model",
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	handlerDone := make(chan struct{})
+	go func() {
+		router.HandlerFunc()(c)
+		close(handlerDone)
+	}()
+
+	select {
+	case <-enqueued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request was not enqueued")
+	}
+
+	cancelRequest()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return after client cancellation")
+	}
+
+	c.Writer.WriteHeaderNow()
+
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+
+	after := requestCounterValue(
+		t,
+		router,
+		"fair-model",
+		"/v1/chat/completions",
+		strconv.Itoa(clientCancelledStatusCode),
+		clientCancelledFinishReason,
+	)
+	assert.Equal(t, before+1, after)
+}
+
+func TestRouter_HandlerFunc_ForcedDrain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendStarted := make(chan struct{}, 1)
+	releaseBackend := make(chan struct{})
+
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case backendStarted <- struct{}{}:
+		default:
+		}
+
+		<-releaseBackend
+	})
+
+	router, store, backend := setupFairnessTestRouter(t, backendHandler)
+	defer backend.Close()
+	defer close(releaseBackend)
+
+	previousFairness := EnableFairnessScheduling
+	previousSessionBoost := EnableSessionBoost
+
+	EnableFairnessScheduling = false
+	EnableSessionBoost = false
+
+	defer func() {
+		EnableFairnessScheduling = previousFairness
+		EnableSessionBoost = previousSessionBoost
+	}()
+
+	metricModel := metrics.UnknownModel
+	if store.HasModel("fair-model") {
+		metricModel = "fair-model"
+	}
+
+	statusCode := strconv.Itoa(http.StatusServiceUnavailable)
+	requestsBefore := requestCounterValue(
+		t,
+		router,
+		metricModel,
+		"/v1/chat/completions",
+		statusCode,
+		serverShutdownFinishReason,
+	)
+
+	requestCtx, cancelRequest := context.WithCancelCause(context.Background())
+	defer cancelRequest(context.Canceled)
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"http://router/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"hello cancellation"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"req-forced-drain",
+		http.MethodPost,
+		"/v1/chat/completions",
+		"HTTP/1.1",
+		"fair-model",
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	handlerDone := make(chan struct{})
+
+	go func() {
+		router.HandlerFunc()(c)
+		close(handlerDone)
+	}()
+
+	select {
+	case <-backendStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the upstream backend request")
+	}
+
+	cancelRequest(ErrForcedDrain)
+
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return after forced drain")
+	}
+
+	require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	assert.ErrorIs(t, context.Cause(requestCtx), ErrForcedDrain)
+
+	require.Equal(t, http.StatusServiceUnavailable, c.Writer.Status())
+	c.Writer.WriteHeaderNow()
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Empty(t, w.Body.String())
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, serverShutdownFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, serverShutdownFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "router", accessCtx.ErrorOrigin)
+
+	requestsAfter := requestCounterValue(
+		t,
+		router,
+		metricModel,
+		"/v1/chat/completions",
+		statusCode,
+		serverShutdownFinishReason,
+	)
+
+	assert.Equal(t, requestsBefore+1, requestsAfter)
 }
 
 func TestHandleFairnessScheduling(t *testing.T) {
@@ -2780,8 +4383,8 @@ func TestHandleFairnessScheduling(t *testing.T) {
 			storeWrapper:    func(real datastore.Store) datastore.Store { return &blockingEnqueueStore{Store: real} },
 			cancelAfter:     50 * time.Millisecond,
 			wantErr:         true,
-			wantErrMsg:      "client disconnected",
-			wantHTTPStatus:  http.StatusServiceUnavailable,
+			wantErrMsg:      "request cancelled",
+			wantHTTPStatus:  clientCancelledStatusCode,
 		},
 		{
 			name:            "queue closed while waiting returns 503 distinct from client disconnect",
@@ -2811,6 +4414,18 @@ func TestHandleFairnessScheduling(t *testing.T) {
 			wantErr:             true,
 			wantErrMsg:          "timed out",
 			wantHTTPStatus:      http.StatusGatewayTimeout,
+		},
+		{
+			name:                "session boost client disconnect before dispatch",
+			fairnessTimeout:     10 * time.Second,
+			setUserID:           true,
+			storeWrapper:        func(real datastore.Store) datastore.Store { return &blockingEnqueueStore{Store: real} },
+			cancelAfter:         50 * time.Millisecond,
+			enableSessionBoost:  true,
+			sessionBoostTimeout: 10 * time.Second,
+			wantErr:             true,
+			wantErrMsg:          "request cancelled",
+			wantHTTPStatus:      clientCancelledStatusCode,
 		},
 	}
 
@@ -2878,12 +4493,177 @@ func TestHandleFairnessScheduling(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 			}
+			c.Writer.WriteHeaderNow()
 			assert.Equal(t, tt.wantHTTPStatus, w.Code)
 			if tt.wantBodyContains != "" {
 				assert.Contains(t, w.Body.String(), tt.wantBodyContains)
 			}
 		})
 	}
+}
+
+func TestHandleFairnessScheduling_CancelAfterAdmissionDoesNotDispatch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var backendCalls atomic.Int32
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	router, store, backend := setupFairnessTestRouter(t, backendHandler)
+	defer backend.Close()
+
+	previousSessionBoost := EnableSessionBoost
+	EnableSessionBoost = false
+	defer func() { EnableSessionBoost = previousSessionBoost }()
+
+	router.queueTimeout = 5 * time.Second
+
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+
+	router.store = &cancelAfterAdmissionStore{
+		Store:  store,
+		cancel: cancelClient,
+	}
+
+	storeCtx, stopStore := context.WithCancel(context.Background())
+	defer stopStore()
+	router.store.Run(storeCtx)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	reqBody := `{"model":"fair-model","prompt":"hello fairness"}`
+	var err error
+	c.Request, err = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		"/v1/chat/completions",
+		bytes.NewBufferString(reqBody),
+	)
+	require.NoError(t, err)
+
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(accesslog.AccessLogContextKey, accesslog.NewAccessLogContext(
+		"req-test",
+		c.Request.Method,
+		c.Request.URL.Path,
+		c.Request.Proto,
+		"",
+	))
+
+	modelRequest, err := ParseModelRequest(c)
+	require.NoError(t, err)
+
+	prompt, err := utils.ParsePrompt(modelRequest)
+	require.NoError(t, err)
+
+	c.Set(PromptKey, prompt)
+	c.Set(common.UserIdKey, "user-test")
+	c.Set("metricsRecorder", metrics.NewRequestMetricsRecorder(
+		router.metrics,
+		"fair-model",
+		"/v1/chat/completions",
+	))
+
+	err = router.handleFairnessScheduling(c, modelRequest, "req-test", "fair-model")
+
+	require.ErrorIs(t, err, context.Canceled)
+
+	c.Writer.WriteHeaderNow()
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+	assert.Zero(t, backendCalls.Load())
+
+	finishReason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, finishReason)
+
+	accessCtx := accesslog.GetAccessLogContext(c)
+	require.NotNil(t, accessCtx)
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+}
+
+func TestHandleFairnessScheduling_ForcedDrainTakesPrecedenceOverQueueClosure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router, store, backend := setupFairnessTestRouter(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	previousSessionBoost := EnableSessionBoost
+	EnableSessionBoost = false
+	defer func() { EnableSessionBoost = previousSessionBoost }()
+
+	router.queueTimeout = 5 * time.Second
+
+	clientCtx, cancelClient := context.WithCancelCause(context.Background())
+	defer cancelClient(context.Canceled)
+
+	router.store = &forcedDrainAndQueueClosingStore{
+		Store:  store,
+		cancel: cancelClient,
+	}
+
+	storeCtx, stopStore := context.WithCancel(context.Background())
+	defer stopStore()
+	router.store.Run(storeCtx)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	var err error
+	c.Request, err = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		"/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"hello fairness"}`),
+	)
+	require.NoError(t, err)
+
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(accesslog.AccessLogContextKey, accesslog.NewAccessLogContext(
+		"req-forced-drain",
+		c.Request.Method,
+		c.Request.URL.Path,
+		c.Request.Proto,
+		"",
+	))
+
+	modelRequest, err := ParseModelRequest(c)
+	require.NoError(t, err)
+
+	prompt, err := utils.ParsePrompt(modelRequest)
+	require.NoError(t, err)
+
+	c.Set(PromptKey, prompt)
+	c.Set(common.UserIdKey, "user-test")
+	c.Set("metricsRecorder", metrics.NewRequestMetricsRecorder(
+		router.metrics,
+		"fair-model",
+		"/v1/chat/completions",
+	))
+
+	err = router.handleFairnessScheduling(c, modelRequest, "req-forced-drain", "fair-model")
+
+	require.ErrorIs(t, err, context.Canceled)
+
+	c.Writer.WriteHeaderNow()
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+
+	finishReason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, serverShutdownFinishReason, finishReason)
+
+	accessCtx := accesslog.GetAccessLogContext(c)
+	require.NotNil(t, accessCtx)
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, serverShutdownFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "router", accessCtx.ErrorOrigin)
 }
 
 // --- Test helper: store wrapper that accepts Enqueue but never notifies ---
@@ -2896,6 +4676,50 @@ type blockingEnqueueStore struct {
 
 func (s *blockingEnqueueStore) Enqueue(req *datastore.Request) error {
 	// Accept the request but never signal NotifyChan — simulates a full queue.
+	return nil
+}
+
+type signalingBlockingEnqueueStore struct {
+	datastore.Store
+	enqueued chan struct{}
+}
+
+func (s *signalingBlockingEnqueueStore) Enqueue(*datastore.Request) error {
+	select {
+	case s.enqueued <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+type cancelAfterAdmissionStore struct {
+	datastore.Store
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterAdmissionStore) Enqueue(req *datastore.Request) error {
+	if err := s.Store.Enqueue(req); err != nil {
+		return err
+	}
+	select {
+	case <-req.NotifyChan:
+		// The real queue has dequeued and notified the request.
+		// Cancel before returning so both select channels are ready.
+		s.cancel()
+		return nil
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("timed out waiting for request admission")
+	}
+}
+
+type forcedDrainAndQueueClosingStore struct {
+	datastore.Store
+	cancel context.CancelCauseFunc
+}
+
+func (s *forcedDrainAndQueueClosingStore) Enqueue(req *datastore.Request) error {
+	s.cancel(ErrForcedDrain)
+	req.Cancel()
 	return nil
 }
 
@@ -3032,6 +4856,105 @@ func TestDoRequestHonorsTimeout(t *testing.T) {
 	assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "should not fail before the timeout")
 }
 
+// TestDoRequest_Non2xxReturnsDecodeUpstreamError verifies a non-2xx decode
+// response is returned as *connectors.DecodeUpstreamError carrying the body, so
+// the retry loop can forward the real status/body instead of masking it as 503.
+func TestDoRequest_Non2xxReturnsDecodeUpstreamError(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"maximum context length exceeded"}`)
+	}))
+	defer backend.Close()
+
+	host, port := splitHostPort(t, backend.URL)
+	req, err := http.NewRequest(http.MethodPost, backend.URL+"/v1/chat/completions", strings.NewReader("{}"))
+	require.NoError(t, err)
+
+	resp, err := doRequest(req, host, port, 0, proxyTransport)
+	require.NotNil(t, resp)
+
+	var decodeErr *connectors.DecodeUpstreamError
+	require.ErrorAs(t, err, &decodeErr, "non-2xx must be a *DecodeUpstreamError so it can be forwarded")
+	assert.Equal(t, http.StatusBadRequest, decodeErr.StatusCode)
+	assert.Contains(t, string(decodeErr.Body), "maximum context length exceeded")
+}
+
+// TestProxy_ForwardsUpstream4xx verifies a deterministic 4xx from the decode
+// upstream is forwarded to the client (status + body) without retrying other
+// pods, instead of being retried into a 503.
+func TestProxy_ForwardsUpstream4xx(t *testing.T) {
+	var receivedBodies []string
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics":
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			return
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		receivedBodies = append(receivedBodies, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"maximum context length exceeded"}`)
+	}))
+	defer backend.Close()
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendIP := backendURL.Hostname()
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+
+	store := datastore.New()
+	router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+
+	modelServer := &aiv1alpha1.ModelServer{
+		ObjectMeta: v1.ObjectMeta{Name: "ms-4xx", Namespace: "default"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			Model:           func(s string) *string { return &s }("base-model"),
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+			InferenceEngine: "vLLM",
+		},
+	}
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-4xx-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-4xx-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning},
+	}
+	modelRoute := &aiv1alpha1.ModelRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "mr-4xx", Namespace: "default"},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: "4xx-model",
+			Rules: []*aiv1alpha1.Rule{
+				{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "ms-4xx"}}},
+			},
+		},
+	}
+
+	store.AddOrUpdateModelServer(modelServer, sets.New(
+		types.NamespacedName{Name: "pod-4xx-1", Namespace: "default"},
+		types.NamespacedName{Name: "pod-4xx-2", Namespace: "default"},
+	))
+	store.AddOrUpdatePod(pod1, []*aiv1alpha1.ModelServer{modelServer})
+	store.AddOrUpdatePod(pod2, []*aiv1alpha1.ModelServer{modelServer})
+	store.AddOrUpdateModelRoute(modelRoute)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"4xx-model","prompt":"hi"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code, "must forward the last upstream 400, not retry into 503")
+	assert.Contains(t, w.Body.String(), "maximum context length exceeded")
+	assert.Len(t, receivedBodies, 2, "all candidate pods must be attempted before forwarding")
+}
+
 // With no timeout configured the request is bounded only by its context
 func TestDoRequestWithoutTimeoutStillWaits(t *testing.T) {
 	release := make(chan struct{})
@@ -3051,6 +4974,119 @@ func TestDoRequestWithoutTimeoutStillWaits(t *testing.T) {
 	_, err = doRequest(req, host, port, 0, proxyTransport)
 	assert.Error(t, err, "without a policy timeout only the request context bounds the call")
 	close(release)
+}
+
+// newUpstream4xxRouter builds a router whose two pods both point at one
+// httptest backend serving handler, mirroring TestProxy_ForwardsUpstream4xx.
+func newUpstream4xxRouter(t *testing.T, handler http.HandlerFunc) *Router {
+	t.Helper()
+	backend := httptest.NewServer(handler)
+	t.Cleanup(backend.Close)
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendIP := backendURL.Hostname()
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+
+	store := datastore.New()
+	router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+
+	modelServer := &aiv1alpha1.ModelServer{
+		ObjectMeta: v1.ObjectMeta{Name: "ms-4xx", Namespace: "default"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			Model:           func(s string) *string { return &s }("base-model"),
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+			InferenceEngine: "vLLM",
+		},
+	}
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-4xx-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-4xx-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning},
+	}
+	modelRoute := &aiv1alpha1.ModelRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "mr-4xx", Namespace: "default"},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: "4xx-model",
+			Rules: []*aiv1alpha1.Rule{
+				{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "ms-4xx"}}},
+			},
+		},
+	}
+
+	store.AddOrUpdateModelServer(modelServer, sets.New(
+		types.NamespacedName{Name: "pod-4xx-1", Namespace: "default"},
+		types.NamespacedName{Name: "pod-4xx-2", Namespace: "default"},
+	))
+	store.AddOrUpdatePod(pod1, []*aiv1alpha1.ModelServer{modelServer})
+	store.AddOrUpdatePod(pod2, []*aiv1alpha1.ModelServer{modelServer})
+	store.AddOrUpdateModelRoute(modelRoute)
+	return router
+}
+
+// TestProxy_RetriesPodState4xx verifies a pod-state 4xx (e.g. 429 rate limit)
+// is retried on the next pod instead of being short-circuited.
+func TestProxy_RetriesPodState4xx(t *testing.T) {
+	var calls int32
+	router := newUpstream4xxRouter(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics", "/v1/models":
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "")
+			return
+		}
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":"rate limited"}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"id":"retry-429-ok"}`)
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"4xx-model","prompt":"hi"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, http.StatusOK, w.Code, "pod-state 429 must be retried on the next pod")
+	assert.Contains(t, w.Body.String(), "retry-429-ok")
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
+}
+
+// TestProxy_ForwardsLastUpstreamError verifies the non-PD loop forwards the
+// last upstream 5xx (status + body) once retries are exhausted, instead of the
+// generic 503 "request to all pods failed".
+func TestProxy_ForwardsLastUpstreamError(t *testing.T) {
+	var calls int32
+	router := newUpstream4xxRouter(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics", "/v1/models":
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "")
+			return
+		}
+		n := atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"error":"backend %d failed"}`, n)
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"4xx-model","prompt":"hi"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code, "last upstream 5xx must be forwarded, not masked as 503")
+	assert.Contains(t, w.Body.String(), "backend 2 failed")
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
 }
 
 func splitHostPort(t *testing.T, rawURL string) (string, int32) {
@@ -3279,4 +5315,582 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, w.Code)
 		})
 	}
+}
+
+// TestRouter_ProxyToPDDisaggregated_DecodeUpstreamError covers the review concern that a
+// non-2xx Responses upstream response, if written to c.Writer immediately, would make
+// c.Writer.Written() true and stop the retry loop above from trying another prefill/decode
+// pair on the very first failed attempt. connectors.DecodeUpstreamError lets decoderProxy
+// report such a response without writing it, so this verifies the retry loop actually uses
+// that: it keeps retrying while the error is only a captured-but-unwritten
+// DecodeUpstreamError, and forwards the real upstream response once retries are exhausted.
+func TestRouter_ProxyToPDDisaggregated_DecodeUpstreamError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.2"},
+	}
+	info1 := &datastore.PodInfo{Pod: pod1}
+	info2 := &datastore.PodInfo{Pod: pod2}
+
+	t.Run("retries the second pod pair instead of stopping on the first non-2xx", func(t *testing.T) {
+		store := datastore.New()
+		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+		ctx := &framework.Context{
+			Model:       "responses-model",
+			PrefillPods: []*datastore.PodInfo{info1, info2},
+			DecodePods:  []*datastore.PodInfo{info1, info2},
+		}
+
+		mockConnector := &mockKVConnector{}
+		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+			if mockConnector.calls.Load() == 1 {
+				// First pod pair: a genuine non-2xx Responses response, captured but not
+				// written yet. c.Writer.Written() must stay false so the loop retries.
+				return 0, &connectors.DecodeUpstreamError{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{},
+					Body:       []byte(`{"error":"pod 1 overloaded"}`),
+				}
+			}
+			// Second pod pair succeeds.
+			c.Writer.WriteHeader(http.StatusOK)
+			_, _ = c.Writer.Write([]byte(`{"id":"resp_1"}`))
+			return 7, nil
+		}
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest("POST", "/v1/responses", bytes.NewBufferString(`{"model":"responses-model"}`))
+
+		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "responses-model"}, 8000, 2*time.Second)
+
+		assert.NoError(t, err)
+		assert.Equal(t, int32(2), mockConnector.calls.Load(),
+			"must retry the second pod pair after the first returns a captured, unwritten Responses error")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"id":"resp_1"}`, w.Body.String())
+	})
+
+	t.Run("forwards the last attempt's real status, body, and headers once retries are exhausted", func(t *testing.T) {
+		store := datastore.New()
+		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+		ctx := &framework.Context{
+			Model:       "responses-model",
+			PrefillPods: []*datastore.PodInfo{info1, info2},
+			DecodePods:  []*datastore.PodInfo{info1, info2},
+		}
+
+		mockConnector := &mockKVConnector{}
+		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+			// Every attempt fails with a genuine (not connection-level) upstream error.
+			n := mockConnector.calls.Load()
+			return 0, &connectors.DecodeUpstreamError{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"X-Upstream-Pod": []string{fmt.Sprintf("pod-%d", n)}},
+				Body:       []byte(fmt.Sprintf(`{"error":"pod %d overloaded"}`, n)),
+			}
+		}
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest("POST", "/v1/responses", bytes.NewBufferString(`{"model":"responses-model"}`))
+
+		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "responses-model"}, 8000, 2*time.Second)
+
+		var respErr *connectors.DecodeUpstreamError
+		assert.ErrorAs(t, err, &respErr)
+		assert.Equal(t, int32(2), mockConnector.calls.Load())
+		// The client must see the LAST attempt's real upstream response, not a generic 500.
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.Equal(t, `{"error":"pod 2 overloaded"}`, w.Body.String())
+		assert.Equal(t, "pod-2", w.Header().Get("X-Upstream-Pod"))
+	})
+
+	t.Run("retries a pod-state 4xx such as 429", func(t *testing.T) {
+		store := datastore.New()
+		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+		ctx := &framework.Context{
+			Model:       "responses-model",
+			PrefillPods: []*datastore.PodInfo{info1, info2},
+			DecodePods:  []*datastore.PodInfo{info1, info2},
+		}
+
+		mockConnector := &mockKVConnector{}
+		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+			if mockConnector.calls.Load() == 1 {
+				return 0, &connectors.DecodeUpstreamError{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{},
+					Body:       []byte(`{"error":"rate limited"}`),
+				}
+			}
+			c.Writer.WriteHeader(http.StatusOK)
+			_, _ = c.Writer.Write([]byte(`{"id":"resp_429_retry"}`))
+			return 7, nil
+		}
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest("POST", "/v1/responses", bytes.NewBufferString(`{"model":"responses-model"}`))
+
+		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "responses-model"}, 8000, 2*time.Second)
+
+		assert.NoError(t, err)
+		assert.Equal(t, int32(2), mockConnector.calls.Load(), "a pod-state 429 must be retried on the next pair")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"id":"resp_429_retry"}`, w.Body.String())
+	})
+
+	t.Run("retries a 400 and succeeds on the second pair (mixed-limit recovery)", func(t *testing.T) {
+		store := datastore.New()
+		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+		ctx := &framework.Context{
+			Model:       "responses-model",
+			PrefillPods: []*datastore.PodInfo{info1, info2},
+			DecodePods:  []*datastore.PodInfo{info1, info2},
+		}
+
+		mockConnector := &mockKVConnector{}
+		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+			// First pair rejects with 400 (older/smaller context limit), second pair succeeds.
+			if mockConnector.calls.Load() == 1 {
+				return 0, &connectors.DecodeUpstreamError{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{},
+					Body:       []byte(`{"error":"maximum context length exceeded"}`),
+				}
+			}
+			c.Writer.WriteHeader(http.StatusOK)
+			_, _ = c.Writer.Write([]byte(`{"id":"resp_429_retry"}`))
+			return 7, nil
+		}
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest("POST", "/v1/responses", bytes.NewBufferString(`{"model":"responses-model"}`))
+
+		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "responses-model"}, 8000, 2*time.Second)
+
+		assert.NoError(t, err)
+		assert.Equal(t, int32(2), mockConnector.calls.Load(), "a 400 from one pair must be retried on the next pair")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"id":"resp_429_retry"}`, w.Body.String())
+	})
+}
+
+func TestRouter_ProxyToPDDisaggregated_NonRetryableError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.2"},
+	}
+	info1 := &datastore.PodInfo{Pod: pod1}
+	info2 := &datastore.PodInfo{Pod: pod2}
+
+	t.Run("non-retryable error is returned immediately without retrying", func(t *testing.T) {
+		store := datastore.New()
+		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+		ctx := &framework.Context{
+			Model:       "test-model",
+			PrefillPods: []*datastore.PodInfo{info1, info2},
+			DecodePods:  []*datastore.PodInfo{info1, info2},
+		}
+
+		mockConnector := &mockKVConnector{}
+		buildErr := &connectors.NonRetryableError{Err: fmt.Errorf("failed to marshal request body: json: unsupported type")}
+		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+			return 0, buildErr
+		}
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"test-model"}`))
+
+		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "test-model"}, 8000, 2*time.Second)
+
+		assert.Error(t, err)
+		var nonRetryable *connectors.NonRetryableError
+		assert.ErrorAs(t, err, &nonRetryable, "error must be a NonRetryableError")
+		assert.Equal(t, int32(1), mockConnector.calls.Load(), "must not retry a non-retryable error")
+	})
+
+	t.Run("transient upstream error is still retried", func(t *testing.T) {
+		store := datastore.New()
+		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+		ctx := &framework.Context{
+			Model:       "test-model",
+			PrefillPods: []*datastore.PodInfo{info1, info2},
+			DecodePods:  []*datastore.PodInfo{info1, info2},
+		}
+
+		mockConnector := &mockKVConnector{}
+		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+			return 0, fmt.Errorf("connection refused")
+		}
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"test-model"}`))
+
+		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "test-model"}, 8000, 2*time.Second)
+
+		assert.Error(t, err)
+		assert.Equal(t, int32(2), mockConnector.calls.Load(), "transient errors must still be retried across all pod pairs")
+	})
+}
+
+func TestRouter_ProxyToPDDisaggregated_DoesNotRetryAfterClientCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	pod1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{
+			Name: "pod-1", Namespace: "default",
+		},
+		Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+	}
+
+	pod2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{
+			Name: "pod-2", Namespace: "default",
+		},
+		Status: corev1.PodStatus{PodIP: "10.0.0.2"},
+	}
+
+	info1 := &datastore.PodInfo{Pod: pod1}
+	info2 := &datastore.PodInfo{Pod: pod2}
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	router.store = &noOpPodFlightAccountingStore{
+		Store: store,
+	}
+
+	routeCtx := &framework.Context{
+		Model:       "test-model",
+		PrefillPods: []*datastore.PodInfo{info1, info2},
+		DecodePods:  []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"test-model"}`),
+	)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	mockConnector := &mockKVConnector{}
+	var activeContextCalls atomic.Int32
+
+	mockConnector.proxyHandler = func(
+		c *gin.Context,
+		reqBody map[string]interface{},
+		prefillAddr, decodeAddr string,
+		hooks *connectors.OnFlightHooks,
+	) (int, error) {
+		if err := c.Request.Context().Err(); err != nil {
+			return 0, err
+		}
+
+		activeContextCalls.Add(1)
+		cancelRequest()
+		return 0, c.Request.Context().Err()
+	}
+
+	err = router.proxyToPDDisaggregated(
+		c,
+		c.Request,
+		routeCtx,
+		mockConnector,
+		ModelRequest{"model": "test-model"},
+		8000,
+		2*time.Second,
+	)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(1), mockConnector.calls.Load())
+	assert.Equal(t, int32(1), activeContextCalls.Load())
+	assert.Empty(t, w.Body.String())
+}
+
+func TestRouter_ProxyToPDDisaggregated_RetriesWhenUpstreamReturnsContextCanceled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	info1, info2 := newCancellationTestPods()
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	routeCtx := &framework.Context{
+		Model:       "test-model",
+		PrefillPods: []*datastore.PodInfo{info1, info2},
+		DecodePods:  []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"/v1/chat/completions",
+	)
+
+	mockConnector := &mockKVConnector{}
+	var activeContextCalls atomic.Int32
+
+	mockConnector.proxyHandler = func(
+		c *gin.Context,
+		reqBody map[string]interface{},
+		prefillAddr, decodeAddr string,
+		hooks *connectors.OnFlightHooks,
+	) (int, error) {
+		if err := c.Request.Context().Err(); err != nil {
+			return 0, err
+		}
+
+		activeContextCalls.Add(1)
+
+		if mockConnector.calls.Load() == 1 {
+			return 0, context.Canceled
+		}
+
+		c.Writer.WriteHeader(http.StatusOK)
+		_, _ = c.Writer.Write([]byte(`{"id":"retry-ok"}`))
+		return 7, nil
+	}
+
+	err := router.proxyToPDDisaggregated(
+		c,
+		req,
+		routeCtx,
+		mockConnector,
+		ModelRequest{"model": "test-model"},
+		8000,
+		2*time.Second,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), mockConnector.calls.Load())
+	assert.Equal(t, int32(2), activeContextCalls.Load())
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, `{"id":"retry-ok"}`, w.Body.String())
+	assert.NoError(t, requestCtx.Err())
+}
+
+func TestRouter_ProxyToPDDisaggregated_RetriesAfterUpstreamTimeout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	info1, info2 := newCancellationTestPods()
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	routeCtx := &framework.Context{
+		Model:       "test-model",
+		PrefillPods: []*datastore.PodInfo{info1, info2},
+		DecodePods:  []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"/v1/chat/completions",
+	)
+
+	const upstreamTimeout = 100 * time.Millisecond
+
+	mockConnector := &mockKVConnector{}
+	var activeContextCalls atomic.Int32
+
+	mockConnector.proxyHandler = func(
+		c *gin.Context,
+		reqBody map[string]interface{},
+		prefillAddr, decodeAddr string,
+		hooks *connectors.OnFlightHooks,
+	) (int, error) {
+		if err := c.Request.Context().Err(); err != nil {
+			return 0, err
+		}
+		activeContextCalls.Add(1)
+
+		if mockConnector.calls.Load() == 1 {
+			attemptCtx, cancelAttempt := context.WithCancel(c.Request.Context())
+			timer := time.AfterFunc(mockConnector.timeout, cancelAttempt)
+			defer func() {
+				timer.Stop()
+				cancelAttempt()
+			}()
+
+			<-attemptCtx.Done()
+			return 0, attemptCtx.Err()
+		}
+
+		c.Writer.WriteHeader(http.StatusOK)
+		_, _ = c.Writer.Write([]byte(`{"id":"retry-ok"}`))
+		return 7, nil
+	}
+
+	err := router.proxyToPDDisaggregated(
+		c,
+		req,
+		routeCtx,
+		mockConnector,
+		ModelRequest{"model": "test-model"},
+		8000,
+		upstreamTimeout,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), mockConnector.calls.Load())
+	assert.Equal(t, int32(2), activeContextCalls.Load())
+	assert.Equal(t, upstreamTimeout, mockConnector.timeout)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, `{"id":"retry-ok"}`, w.Body.String())
+	assert.NoError(t, requestCtx.Err())
+}
+
+func TestRouter_ProxyToPDDisaggregated_DoesNotAttemptWhenClientAlreadyCancelled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	info1, info2 := newCancellationTestPods()
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	routeCtx := &framework.Context{
+		Model:       "test-model",
+		PrefillPods: []*datastore.PodInfo{info1, info2},
+		DecodePods:  []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	cancelRequest()
+
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"/v1/chat/completions",
+	)
+
+	mockConnector := &mockKVConnector{}
+
+	err := router.proxyToPDDisaggregated(
+		c,
+		req,
+		routeCtx,
+		mockConnector,
+		ModelRequest{"model": "test-model"},
+		8000,
+		2*time.Second,
+	)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), mockConnector.calls.Load())
+	assert.Empty(t, w.Body.String())
+}
+
+func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	info1, info2 := newCancellationTestPods()
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	router.store = &noOpPodFlightAccountingStore{Store: store}
+
+	routeCtx := &framework.Context{
+		Model:       "test-model",
+		PrefillPods: []*datastore.PodInfo{info1, info2},
+		DecodePods:  []*datastore.PodInfo{info1, info2},
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	c, w, req := newCancellationTestRequest(
+		t,
+		requestCtx,
+		"/v1/chat/completions",
+	)
+
+	mockConnector := &mockKVConnector{}
+	var activeContextCalls atomic.Int32
+
+	mockConnector.proxyHandler = func(
+		c *gin.Context,
+		reqBody map[string]interface{},
+		prefillAddr, decodeAddr string,
+		hooks *connectors.OnFlightHooks,
+	) (int, error) {
+		if err := c.Request.Context().Err(); err != nil {
+			return 0, err
+		}
+
+		activeContextCalls.Add(1)
+
+		if mockConnector.calls.Load() == 2 {
+			cancelRequest()
+			return 0, fmt.Errorf("upstream transport failure")
+		}
+
+		return 0, fmt.Errorf("upstream temporary failure")
+	}
+
+	err := router.proxyToPDDisaggregated(
+		c,
+		req,
+		routeCtx,
+		mockConnector,
+		ModelRequest{"model": "test-model"},
+		8000,
+		2*time.Second,
+	)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(2), mockConnector.calls.Load())
+	assert.Equal(t, int32(2), activeContextCalls.Load())
+	assert.Empty(t, w.Body.String())
 }

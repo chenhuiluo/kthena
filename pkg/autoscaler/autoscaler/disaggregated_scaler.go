@@ -48,7 +48,7 @@ type DisaggregatedAutoscaler struct {
 }
 
 // DisaggregatedScalingMeta stores immutable policy-derived configuration used by
-// the scaler instance. A new scaler is created when the policy generation changes.
+// the scaler instance. A new scaler is created when the policy is edited or recreated.
 type DisaggregatedScalingMeta struct {
 	Config        *workload.DisaggregatedTarget
 	MetricTargets map[string]algorithm.Metrics
@@ -103,6 +103,7 @@ func NewDisaggregatedAutoscaler(policy *workload.AutoscalingPolicy) *Disaggregat
 		Collectors: collectors,
 		Statuses:   statuses,
 		Generations: Generations{
+			AutoscalePolicyUID:        policy.UID,
 			AutoscalePolicyGeneration: policy.Generation,
 		},
 	}
@@ -110,7 +111,8 @@ func NewDisaggregatedAutoscaler(policy *workload.AutoscalingPolicy) *Disaggregat
 
 // NeedUpdate reports whether the cached scaler should be rebuilt for the latest policy.
 func (autoscaler *DisaggregatedAutoscaler) NeedUpdate(policy *workload.AutoscalingPolicy) bool {
-	return autoscaler.Generations.AutoscalePolicyGeneration != policy.Generation
+	return autoscaler.AutoscalePolicyUID != policy.UID ||
+		autoscaler.AutoscalePolicyGeneration != policy.Generation
 }
 
 // Scale computes final replicas for every role in a DisaggregatedTarget.
@@ -166,22 +168,22 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 
 		// Metric sources are role-scoped before each collection so pod scraping is
 		// automatically filtered to pods carrying the current role label.
-		unreadyInstancesCount, readyInstancesMetrics, externalMetrics, err := collector.UpdateMetrics(ctx, podLister, metricSourcesForRole(roleName, roleParam.MetricSources))
+		unreadyInstancesCountByMetric, readyInstancesMetrics, externalMetrics, err := collector.UpdateMetrics(ctx, podLister, metricSourcesForRole(roleName, roleParam.MetricSources))
 		if err != nil {
 			return nil, fmt.Errorf("update metrics for role %s: %w", roleName, err)
 		}
 
 		scaleResult := scaleOneTarget(scaleOneTargetInput{
-			Status:                status,
-			Behavior:              &policy.Spec.Behavior,
-			MinReplicas:           roleParam.MinReplicas,
-			MaxReplicas:           roleParam.MaxReplicas,
-			CurrentReplicas:       current,
-			TolerancePercent:      policy.Spec.TolerancePercent,
-			MetricTargets:         collector.MetricTargets,
-			UnreadyInstancesCount: unreadyInstancesCount,
-			ReadyInstancesMetrics: readyInstancesMetrics,
-			ExternalMetrics:       externalMetrics,
+			Status:                        status,
+			Behavior:                      &policy.Spec.Behavior,
+			MinReplicas:                   roleParam.MinReplicas,
+			MaxReplicas:                   roleParam.MaxReplicas,
+			CurrentReplicas:               current,
+			TolerancePercent:              policy.Spec.TolerancePercent,
+			MetricTargets:                 collector.MetricTargets,
+			UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
+			ReadyInstancesMetrics:         readyInstancesMetrics,
+			ExternalMetrics:               externalMetrics,
 		})
 		if scaleResult.Skip {
 			klog.InfoS("skip disaggregated scaling because role metrics are unavailable", "role", roleName)

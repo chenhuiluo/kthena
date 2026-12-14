@@ -19,8 +19,8 @@ package cache
 import (
 	"sync"
 
-	"istio.io/istio/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
@@ -77,6 +77,9 @@ type ModelPrefixStore struct {
 	podHashes    map[types.NamespacedName]Cache[hashModelKey, struct{}] // Map of pod to its hash LRU
 	topK         int                                                    // Each match returns at most topK pods.
 	hashCapacity int                                                    // Capacity for each pod's hash LRU
+
+	// unregisterPodCallback removes the pod-deletion callback; set at construction.
+	unregisterPodCallback func()
 }
 
 // NewModelPrefixStore creates a new ModelPrefixStore with the specified capacity and topK
@@ -89,9 +92,19 @@ func NewModelPrefixStore(store datastore.Store, hashCapacity, topK int) *ModelPr
 	}
 
 	// Register callback for pod deletion
-	store.RegisterCallback("Pod", s.onPodDeleted)
+	s.unregisterPodCallback = store.RegisterCallback("Pod", s.onPodDeleted)
 
 	return s
+}
+
+// Close unregisters the pod-deletion callback. The hash data stays readable
+// for in-flight requests; it just stops tracking pod deletions.
+func (s *ModelPrefixStore) Close() error {
+	if s.unregisterPodCallback != nil {
+		s.unregisterPodCallback()
+		s.unregisterPodCallback = nil
+	}
+	return nil
 }
 
 // onPodDeleted is called when a pod is deleted
@@ -168,7 +181,7 @@ func (s *ModelPrefixStore) FindTopMatches(model string, hashes []uint64, pods []
 			// Note: we are iterating over a copy of the set, so we don't need to hold the lock.
 			for pod := range podSet {
 				// Skip if pod is not in the candidate set or already matched
-				if !candidatePods.Contains(pod) {
+				if !candidatePods.Has(pod) {
 					continue
 				}
 				if _, alreadyMatched := matches[pod]; alreadyMatched {

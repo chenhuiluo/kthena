@@ -30,10 +30,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	inferencev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -69,12 +69,53 @@ func (m *MockStore) GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelS
 	return args.Get(0).(*aiv1alpha1.ModelServer)
 }
 
+func (m *MockStore) AddOrUpdateSchedulerProfile(profile *aiv1alpha1.SchedulerProfile) {
+	m.Called(profile)
+}
+
+func (m *MockStore) DeleteSchedulerProfile(name types.NamespacedName) {
+	m.Called(name)
+}
+
+func (m *MockStore) GetSchedulerProfile(name types.NamespacedName) *aiv1alpha1.SchedulerProfile {
+	args := m.Called(name)
+	if args.Get(0) == nil {
+		return nil
+	}
+	return args.Get(0).(*aiv1alpha1.SchedulerProfile)
+}
+
+func (m *MockStore) GetAllSchedulerProfiles() map[types.NamespacedName]*aiv1alpha1.SchedulerProfile {
+	args := m.Called()
+	if args.Get(0) == nil {
+		return nil
+	}
+	return args.Get(0).(map[types.NamespacedName]*aiv1alpha1.SchedulerProfile)
+}
+
+func (m *MockStore) GetModelServerCountForSchedulerProfile(name types.NamespacedName) int {
+	args := m.Called(name)
+	return args.Int(0)
+}
+
+func (m *MockStore) GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName {
+	args := m.Called(name)
+	if args.Get(0) == nil {
+		return nil
+	}
+	return args.Get(0).([]types.NamespacedName)
+}
+
 func (m *MockStore) GetPodsByModelServer(name types.NamespacedName) ([]*datastore.PodInfo, error) {
 	args := m.Called(name)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 	return args.Get(0).([]*datastore.PodInfo), args.Error(1)
+}
+
+func (m *MockStore) GetSchedulablePodsByModelServer(name types.NamespacedName) ([]*datastore.PodInfo, error) {
+	return m.GetPodsByModelServer(name)
 }
 
 func (m *MockStore) AddOrUpdatePod(pod *corev1.Pod, modelServer []*aiv1alpha1.ModelServer) error {
@@ -92,8 +133,8 @@ func (m *MockStore) DeletePod(podName types.NamespacedName) error {
 	return args.Error(0)
 }
 
-func (m *MockStore) MatchModelTarget(modelName string, request *http.Request, gatewayKey string) (datastore.ModelTarget, bool, *aiv1alpha1.ModelRoute, error) {
-	return datastore.ModelTarget{}, false, nil, nil
+func (m *MockStore) MatchModelTarget(modelName string, request *http.Request, gatewayKey string) (datastore.ModelTarget, bool, *aiv1alpha1.ModelRoute, *aiv1alpha1.Rule, error) {
+	return datastore.ModelTarget{}, false, nil, nil, nil
 }
 
 func (m *MockStore) AddOrUpdateModelRoute(mr *aiv1alpha1.ModelRoute) error {
@@ -130,8 +171,9 @@ func (m *MockStore) GetPrefillPodsForDecodeGroup(modelServerName types.Namespace
 	return args.Get(0).([]*datastore.PodInfo), args.Error(1)
 }
 
-func (m *MockStore) RegisterCallback(kind string, callback datastore.CallbackFunc) {
+func (m *MockStore) RegisterCallback(kind string, callback datastore.CallbackFunc) (unregister func()) {
 	m.Called(kind, callback)
+	return func() {}
 }
 
 func (m *MockStore) Run(ctx context.Context) {

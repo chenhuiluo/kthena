@@ -71,10 +71,10 @@ const (
 
 // SetupController 控制面组装主入口: 建客户端 → 按配置创建控制器 → 启动。
 // 流程:
-//   1. BuildConfig + 设 QPS/Burst, 建 kubeClient/kthenaClient/volcanoClient/apiextClient
-//   2. 遍历 cc.Controllers, 创建启用的控制器实例(msc/mc/ac), LWS 随 ModelServing 初始化
-//   3. startControllers 闭包: goroutine 启动各控制器 + debug server(只绑 localhost, 安全)
-//   4. leader election 开则当选 leader 才 startControllers; 否则直接启动
+//  1. BuildConfig + 设 QPS/Burst, 建 kubeClient/kthenaClient/volcanoClient/apiextClient
+//  2. 遍历 cc.Controllers, 创建启用的控制器实例(msc/mc/ac), LWS 随 ModelServing 初始化
+//  3. startControllers 闭包: goroutine 启动各控制器 + debug server(只绑 localhost, 安全)
+//  4. leader election 开则当选 leader 才 startControllers; 否则直接启动
 func SetupController(ctx context.Context, cc Config) {
 	config, err := kube.BuildConfig(cc.MasterURL, cc.Kubeconfig)
 	if err != nil {
@@ -109,7 +109,8 @@ func SetupController(ctx context.Context, cc Config) {
 			case ModelBoosterController:
 				mc = modelbooster.NewModelBoosterController(kubeClient, client)
 			case ModelServingController:
-				msc, err = modelserving.NewModelServingController(kubeClient, client, volcanoClient, apiextClient)
+				msc, err = modelserving.NewModelServingController(kubeClient, client, volcanoClient, apiextClient,
+					modelserving.WithModelExpressServerAddress(cc.ModelExpressServerAddress))
 				if err != nil {
 					klog.Fatalf("failed to create ModelServing controller: %v", err)
 				}
@@ -186,7 +187,7 @@ func SetupController(ctx context.Context, cc Config) {
 			startControllers(ctx)
 			klog.Info("Start as leader")
 		}
-		leaderElector, err := initLeaderElector(kubeClient, startedLeading)
+		leaderElector, err := initLeaderElector(ctx, kubeClient, startedLeading)
 		if err != nil {
 			panic(err)
 		}
@@ -200,7 +201,8 @@ func SetupController(ctx context.Context, cc Config) {
 
 // initLeaderElector 初始化 leader elector(lease lock, 默认 15s lease/10s renew/2s retry)。
 // why leader election: 多副本部署时只有一个当选 leader 跑控制器, 避免多实例同时调谐冲突。
-func initLeaderElector(kubeClient kubernetes.Interface, startedLeading func(ctx context.Context)) (*leaderelection.LeaderElector, error) {
+// initLeaderElector inits a leader elector for leader election
+func initLeaderElector(ctx context.Context, kubeClient kubernetes.Interface, startedLeading func(ctx context.Context)) (*leaderelection.LeaderElector, error) {
 	resourceLock, err := newResourceLock(kubeClient)
 	if err != nil {
 		return nil, err
@@ -213,7 +215,14 @@ func initLeaderElector(kubeClient kubernetes.Interface, startedLeading func(ctx 
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: startedLeading,
 			OnStoppedLeading: func() {
-				klog.Error("leader election lost")
+				select {
+				case <-ctx.Done():
+					klog.Info("leader election stopped, the controller manager is shutting down")
+				default:
+					// Exit so the Pod restarts and rejoins the election as a standby.
+					klog.Error("leader election lost, exiting")
+					klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+				}
 			},
 		},
 		ReleaseOnCancel: false,

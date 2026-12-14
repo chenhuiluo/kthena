@@ -58,7 +58,8 @@ const (
 )
 
 // kvRolesByWorkerType 每 worker type 可声明的 kv_role:
-//   prefill 只能 kv_producer 或 kv_both; decode 只能 kv_consumer 或 kv_both。
+//
+//	prefill 只能 kv_producer 或 kv_both; decode 只能 kv_consumer 或 kv_both。
 var kvRolesByWorkerType = map[workload.ModelWorkerType][]string{
 	workload.ModelWorkerTypePrefill: {kvRoleProducer, kvRoleBoth},
 	workload.ModelWorkerTypeDecode:  {kvRoleConsumer, kvRoleBoth},
@@ -136,10 +137,12 @@ func BuildModelServer(model *workload.ModelBooster) ([]*networking.ModelServer, 
 // 导出供 webhook 复用同一套解析/校验规则。
 //
 // 三个强制校验(确保 P/D 两侧对齐, 否则 PD 无法协作):
-//   ① 至多 1 prefill + 1 decode worker(重复报错, 避免结果依赖 worker 顺序)
-//   ② 两侧同进同出: 任一侧有 kv-transfer-config 而另一侧没有 → 报错
-//   ③ 两侧 connector type 相同 → 最终只返回一个 type(整个 ModelServer 共用一个 connector)
-//   ④ kv_role 校验: prefill 只能 producer/both, decode 只能 consumer/both
+//
+//	① 至多 1 prefill + 1 decode worker(重复报错, 避免结果依赖 worker 顺序)
+//	② 两侧同进同出: 任一侧有 kv-transfer-config 而另一侧没有 → 报错
+//	③ 两侧 connector type 相同 → 最终只返回一个 type(整个 ModelServer 共用一个 connector)
+//	④ kv_role 校验: prefill 只能 producer/both, decode 只能 consumer/both
+//
 // 两侧都没配 kv-transfer-config 也合法(KV 传输可选, 返回 nil,nil)。
 //
 // GetKvConnectorSpec derives the KVConnectorSpec for a backend from its prefill/decode
@@ -295,12 +298,14 @@ func containsString(list []string, s string) bool {
 }
 
 // getPdGroup 生成 PDGroup(仅 disaggregated 后端: vLLMDisaggregated/MindIEDisaggregated)。
-//   GroupKey = GroupNameLabelKey(group-name label), 值=ServingGroup 名
-//   PrefillLabels = {role: prefill}, DecodeLabels = {role: decode}
+//
+//	GroupKey = GroupNameLabelKey(group-name label), 值=ServingGroup 名
+//	PrefillLabels = {role: prefill}, DecodeLabels = {role: decode}
 //
 // why GroupKey=ServingGroup 名(group-name label): 调度边界与配对边界重合 —
-//   ServingGroup 既是 gang 调度单元(PodGroup 名=组名)又是 PD 配对单元(GroupKey 值=group-name=组名),
-//   天然同组配对、跨组不串。若用 ModelServing 名则所有副本混一桶失隔离; 若用 RoleIDKey 则 pre/decode 不同值无法对齐。
+//
+//	ServingGroup 既是 gang 调度单元(PodGroup 名=组名)又是 PD 配对单元(GroupKey 值=group-name=组名),
+//	天然同组配对、跨组不串。若用 ModelServing 名则所有副本混一桶失隔离; 若用 RoleIDKey 则 pre/decode 不同值无法对齐。
 func getPdGroup(backend workload.ModelBackend) *networking.PDGroup {
 	switch backend.Type {
 	case workload.ModelBackendTypeVLLMDisaggregated, workload.ModelBackendTypeMindIEDisaggregated:

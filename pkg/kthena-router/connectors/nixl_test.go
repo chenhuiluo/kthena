@@ -19,6 +19,7 @@ package connectors
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/accesslog"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 )
 
@@ -53,7 +55,7 @@ func TestNIXLConnectorProxy(t *testing.T) {
 		}
 
 		// The NIXL connector will fail due to network issues (prefill request)
-		_, err := connector.Proxy(c, reqBody, "localhost:8000", "localhost:8001", 0, nil)
+		_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, nil)
 		if err == nil {
 			t.Error("Expected NIXL connector Proxy to return error due to network/connection issues")
 		}
@@ -114,9 +116,9 @@ func TestNIXLConnectorProxy(t *testing.T) {
 			t.Error("Expected decode request body to be prepared")
 		} else {
 			fmt.Println("Decode request body:", nixlConn.decodeRequestBody)
-			// Decode request should have include_usage set for non-streaming requests
-			if includeUsage, ok := nixlConn.decodeRequestBody["include_usage"]; !ok || includeUsage != true {
-				t.Errorf("Expected decode request body include_usage to be true, got %v", includeUsage)
+			// Non-streaming must not inject top-level include_usage.
+			if _, ok := nixlConn.decodeRequestBody["include_usage"]; ok {
+				t.Errorf("Expected decode request body to omit include_usage, got %v", nixlConn.decodeRequestBody["include_usage"])
 			}
 			// Should preserve original max_tokens
 			if maxTokens, ok := nixlConn.decodeRequestBody["max_tokens"]; !ok {
@@ -149,7 +151,7 @@ func TestNIXLConnectorProxy(t *testing.T) {
 		}
 
 		// The NIXL connector will fail due to network issues
-		_, err := connector.Proxy(c, reqBody, "localhost:8000", "localhost:8001", 0, nil)
+		_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, nil)
 		if err == nil {
 			t.Error("Expected NIXL connector Proxy to return error due to network/connection issues")
 		}
@@ -243,7 +245,7 @@ func TestNIXLConnectorProxy(t *testing.T) {
 		}
 
 		// The NIXL connector will fail due to network issues
-		_, err := connector.Proxy(c, reqBody, "localhost:8000", "localhost:8001", 0, nil)
+		_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, nil)
 		if err == nil {
 			t.Error("Expected NIXL connector Proxy to return error due to network/connection issues")
 		}
@@ -287,7 +289,7 @@ func TestNIXLConnectorProxy(t *testing.T) {
 		}
 
 		// The NIXL connector will fail due to network issues
-		_, err := connector.Proxy(c, reqBody, "localhost:8000", "localhost:8001", 0, nil)
+		_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, nil)
 		if err == nil {
 			t.Error("Expected NIXL connector Proxy to return error due to network/connection issues")
 		}
@@ -344,7 +346,7 @@ func TestNIXLConnectorProxy(t *testing.T) {
 		}
 
 		// The NIXL connector will fail due to network issues
-		_, err := connector.Proxy(c, reqBody, "localhost:8000", "localhost:8001", 0, nil)
+		_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, nil)
 		if err == nil {
 			t.Error("Expected NIXL connector Proxy to return error due to network/connection issues")
 		}
@@ -378,6 +380,83 @@ func TestNIXLConnectorProxy(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestNIXLBuildPrefillRequestResponsesAPIURLRewrite covers both HTTPRoute
+// URLRewrite directions for NIXL's own prefill-body preparation: the canonical
+// public path rewritten to a custom upstream path, and a custom public path
+// rewritten to the canonical upstream path. Either way the prefill body must be
+// shaped for the Responses API (max_output_tokens), not Chat Completions
+// (max_tokens).
+func TestNIXLBuildPrefillRequestResponsesAPIURLRewrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name         string
+		originalPath string
+		currentPath  string
+		isResponses  bool
+	}{
+		{
+			name:         "canonical public path rewritten to custom upstream path",
+			originalPath: "/v1/responses",
+			currentPath:  "/backend/rewritten-path",
+			isResponses:  true,
+		},
+		{
+			name:         "custom public path rewritten to canonical upstream path",
+			originalPath: "/llm/v1/responses",
+			currentPath:  "/v1/responses",
+			isResponses:  true,
+		},
+		{
+			name:         "chat completions unaffected",
+			originalPath: "/v1/chat/completions",
+			currentPath:  "/v1/chat/completions",
+			isResponses:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("POST", tt.originalPath, nil)
+			accessCtx := accesslog.NewAccessLogContext("req-1", http.MethodPost, tt.originalPath, "HTTP/1.1", "")
+			c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+			// req.URL.Path reflects the HTTPRoute URLRewrite result.
+			req := httptest.NewRequest("POST", tt.currentPath, nil)
+			reqBody := map[string]interface{}{"model": "m", "stream": true}
+
+			connector := NewNIXLConnector().(*NIXLConnector)
+			result, err := connector.buildPrefillRequest(c, req, reqBody)
+			if err != nil {
+				t.Fatalf("buildPrefillRequest returned error: %v", err)
+			}
+			if result == nil {
+				t.Fatal("buildPrefillRequest returned nil")
+			}
+
+			body, err := io.ReadAll(result.Body)
+			if err != nil {
+				t.Fatalf("failed to read prefill request body: %v", err)
+			}
+			var parsed map[string]interface{}
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				t.Fatalf("failed to unmarshal prefill request body: %v", err)
+			}
+
+			_, hasMaxOutputTokens := parsed["max_output_tokens"]
+			_, hasMaxTokens := parsed["max_tokens"]
+			if hasMaxOutputTokens != tt.isResponses {
+				t.Errorf("max_output_tokens present = %v, want %v (body=%v)", hasMaxOutputTokens, tt.isResponses, parsed)
+			}
+			if hasMaxTokens == tt.isResponses {
+				t.Errorf("max_tokens present = %v, want %v (body=%v)", hasMaxTokens, !tt.isResponses, parsed)
+			}
+		})
+	}
 }
 
 func TestNIXLPrefillTimeoutIncludesResponseBody(t *testing.T) {
@@ -493,5 +572,124 @@ func TestNIXLConnectorReqBodyNotMutated(t *testing.T) {
 		if _, existed := keysBefore[k]; !existed {
 			t.Errorf("Proxy() mutated caller reqBody by adding key %q", k)
 		}
+	}
+}
+
+func TestNIXLBuildDecodeRequestMarshalError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	req, _ := http.NewRequest("POST", "/v1/chat/completions", nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	connector := NewNIXLConnector().(*NIXLConnector)
+	result, err := connector.buildDecodeRequest(c, map[string]interface{}{"model": marshalFailer{}}, nil)
+
+	if err == nil {
+		t.Fatal("expected error from buildDecodeRequest on marshal failure, got nil")
+	}
+	if result != nil {
+		t.Errorf("expected nil request on error, got %v", result)
+	}
+}
+
+func TestNIXLProxyPrefillBuildErrorIsNonRetryable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	req, _ := http.NewRequest("POST", "/v1/chat/completions", nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	connector := NewNIXLConnector()
+	reqBody := map[string]interface{}{"model": marshalFailer{}}
+
+	_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, nil)
+	if err == nil {
+		t.Fatal("expected error from Proxy when prefill request build fails")
+	}
+	var nonRetryable *NonRetryableError
+	if !errors.As(err, &nonRetryable) {
+		t.Errorf("expected NonRetryableError, got %T: %v", err, err)
+	}
+}
+
+func TestNIXLProxyPrefillBuildErrorDoesNotLeakHooks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	req, _ := http.NewRequest("POST", "/v1/chat/completions", nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	var prefillIncr, prefillDecr, decodeIncr, decodeDecr int
+	hooks := &OnFlightHooks{
+		IncrPrefill: func() { prefillIncr++ },
+		DecrPrefill: func() { prefillDecr++ },
+		IncrDecode:  func() { decodeIncr++ },
+		DecrDecode:  func() { decodeDecr++ },
+	}
+
+	connector := NewNIXLConnector()
+	reqBody := map[string]interface{}{"model": marshalFailer{}}
+
+	_, err := connector.Proxy(c, reqBody, "127.0.0.1:1", "127.0.0.1:2", 0, hooks)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if prefillIncr != 0 {
+		t.Errorf("IncrPrefill called %d times, want 0", prefillIncr)
+	}
+	if prefillDecr != 0 {
+		t.Errorf("DecrPrefill called %d times, want 0", prefillDecr)
+	}
+	if decodeIncr != 0 {
+		t.Errorf("IncrDecode called %d times, want 0", decodeIncr)
+	}
+	if decodeDecr != 0 {
+		t.Errorf("DecrDecode called %d times, want 0", decodeDecr)
+	}
+}
+
+func TestNIXLProxyDecodePhaseHooksAreCalledAndBalanced(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	prefillServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"kv_transfer_params": nil})
+	}))
+	defer prefillServer.Close()
+
+	req, _ := http.NewRequest("POST", "/v1/chat/completions", nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	var prefillIncr, prefillDecr, decodeIncr, decodeDecr int
+	hooks := &OnFlightHooks{
+		IncrPrefill: func() { prefillIncr++ },
+		DecrPrefill: func() { prefillDecr++ },
+		IncrDecode:  func() { decodeIncr++ },
+		DecrDecode:  func() { decodeDecr++ },
+	}
+
+	connector := NewNIXLConnector()
+	reqBody := map[string]interface{}{"model": "test-model"}
+
+	_, err := connector.Proxy(c, reqBody, prefillServer.Listener.Addr().String(), "127.0.0.1:1", 0, hooks)
+	if err == nil {
+		t.Fatal("expected error (decode addr unreachable)")
+	}
+	if prefillIncr != 1 {
+		t.Errorf("IncrPrefill called %d times, want 1", prefillIncr)
+	}
+	if prefillDecr != 1 {
+		t.Errorf("DecrPrefill called %d times, want 1", prefillDecr)
+	}
+	if decodeIncr != 1 {
+		t.Errorf("IncrDecode called %d times, want 1 (decode phase must be entered)", decodeIncr)
+	}
+	if decodeDecr != 1 {
+		t.Errorf("DecrDecode called %d times, want 1 (decode cleanup must run)", decodeDecr)
 	}
 }

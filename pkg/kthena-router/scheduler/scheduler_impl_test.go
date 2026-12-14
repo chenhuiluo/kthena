@@ -31,6 +31,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/testutil"
 )
 
 // TestTopNPodInfos tests the TopNPodInfos function
@@ -220,12 +221,14 @@ func TestSchedulePDGroup(t *testing.T) {
 			}
 
 			// Create scheduler with minimal configuration
-			scheduler := NewScheduler(store, nil).(*SchedulerImpl)
+			sched := NewScheduler(store)
+			scheduler := sched.(*SchedulerImpl)
 
 			// Create scheduling context with PDGroup enabled
 			ctx := &framework.Context{
 				Prompt:          &common.ChatMessage{},
 				ModelServerName: modelServerName,
+				ScheduleChain:   newDefaultTestChain(t, store),
 				PDGroup: &aiv1alpha1.PDGroup{
 					GroupKey:      "pd-group",
 					DecodeLabels:  map[string]string{"role": "decode"},
@@ -261,14 +264,300 @@ func TestSchedulePDGroup(t *testing.T) {
 	}
 }
 
+func TestSchedulePDGroupStickyPair(t *testing.T) {
+	type stickyCase struct {
+		name                string
+		stickyDecode        string
+		stickyPrefill       string
+		overloadDecode      string // RequestWaitingNum above filter threshold
+		overloadPrefill     string
+		deletePrefill       string // remove from store before Schedule
+		updatePods          bool   // update the sticky pair from another goroutine during Schedule
+		wantDecode          string
+		wantPrefill         string
+		wantStickyCleared   bool
+		wantSingleCandidate bool
+	}
+
+	tests := []stickyCase{
+		{
+			name:                "complete sticky pair pins and skips score",
+			stickyDecode:        "decode-b",
+			stickyPrefill:       "prefill-b",
+			wantDecode:          "decode-b",
+			wantPrefill:         "prefill-b",
+			wantSingleCandidate: true,
+		},
+		{
+			name:                "complete sticky pair pins while the pods are updated",
+			stickyDecode:        "decode-b",
+			stickyPrefill:       "prefill-b",
+			updatePods:          true,
+			wantDecode:          "decode-b",
+			wantPrefill:         "prefill-b",
+			wantSingleCandidate: true,
+		},
+		{
+			name:              "sticky decode only still selectable does not prefer half pair",
+			stickyDecode:      "decode-b",
+			stickyPrefill:     "prefill-b",
+			overloadPrefill:   "prefill-b",
+			wantDecode:        "decode-a",
+			wantPrefill:       "prefill-a",
+			wantStickyCleared: true,
+		},
+		{
+			name:              "sticky prefill only still selectable does not prefer half pair",
+			stickyDecode:      "decode-b",
+			stickyPrefill:     "prefill-b",
+			overloadDecode:    "decode-b",
+			wantDecode:        "decode-a",
+			wantPrefill:       "prefill-a",
+			wantStickyCleared: true,
+		},
+		{
+			name:              "sticky prefill deleted clears pin and scores remaining pair",
+			stickyDecode:      "decode-b",
+			stickyPrefill:     "prefill-b",
+			deletePrefill:     "prefill-b",
+			wantDecode:        "decode-a",
+			wantPrefill:       "prefill-a",
+			wantStickyCleared: true,
+		},
+		{
+			name:              "only sticky decode name is ignored for PD pin",
+			stickyDecode:      "decode-b",
+			wantDecode:        "",
+			wantPrefill:       "",
+			wantStickyCleared: false, // PD sticky block not entered
+		},
+		{
+			name:              "only sticky prefill name is ignored for PD pin",
+			stickyPrefill:     "prefill-b",
+			wantDecode:        "",
+			wantPrefill:       "",
+			wantStickyCleared: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := datastore.New()
+			modelServerName := types.NamespacedName{Namespace: "default", Name: "test-model-server"}
+			modelServer := &aiv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: modelServerName.Name, Namespace: modelServerName.Namespace},
+				Spec: aiv1alpha1.ModelServerSpec{
+					WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+						PDGroup: &aiv1alpha1.PDGroup{
+							GroupKey:      "pd-group",
+							DecodeLabels:  map[string]string{"role": "decode"},
+							PrefillLabels: map[string]string{"role": "prefill"},
+						},
+					},
+				},
+			}
+			require.NoError(t, store.AddOrUpdateModelServer(modelServer, nil))
+
+			for _, pod := range []*corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "decode-a", Namespace: "default",
+						Labels: map[string]string{"pd-group": "group-a", "role": "decode"}},
+					Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "prefill-a", Namespace: "default",
+						Labels: map[string]string{"pd-group": "group-a", "role": "prefill"}},
+					Status: corev1.PodStatus{PodIP: "10.0.0.2"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "decode-b", Namespace: "default",
+						Labels: map[string]string{"pd-group": "group-b", "role": "decode"}},
+					Status: corev1.PodStatus{PodIP: "10.0.0.3"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "prefill-b", Namespace: "default",
+						Labels: map[string]string{"pd-group": "group-b", "role": "prefill"}},
+					Status: corev1.PodStatus{PodIP: "10.0.0.4"},
+				},
+			} {
+				require.NoError(t, store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{modelServer}))
+			}
+
+			if tt.deletePrefill != "" {
+				require.NoError(t, store.DeletePod(types.NamespacedName{
+					Namespace: "default", Name: tt.deletePrefill,
+				}))
+			}
+
+			pods, err := store.GetPodsByModelServer(modelServerName)
+			require.NoError(t, err)
+			for _, pod := range pods {
+				if pod.Pod == nil {
+					continue
+				}
+				if pod.Pod.Name == tt.overloadDecode || pod.Pod.Name == tt.overloadPrefill {
+					pod.RequestWaitingNum = 20
+				}
+			}
+
+			sched := NewScheduler(store)
+			scheduler := sched.(*SchedulerImpl)
+			if tt.updatePods {
+				scheduler = schedulerWithoutFilters(store)
+			}
+			ctx := &framework.Context{
+				Prompt:               &common.ChatMessage{},
+				ModelServerName:      modelServerName,
+				ScheduleChain:        newDefaultTestChain(t, store),
+				PDGroup:              modelServer.Spec.WorkloadSelector.PDGroup,
+				StickyPodName:        tt.stickyDecode,
+				StickyPrefillPodName: tt.stickyPrefill,
+			}
+			if tt.updatePods {
+				// Empty chain: no filters, so the concurrent update lands
+				// before the sticky read instead of being ordered by one.
+				ctx.ScheduleChain = &PluginChain{}
+			}
+			if tt.updatePods {
+				wait := updatePodsConcurrently(podsByName(pods, tt.stickyDecode, tt.stickyPrefill)...)
+				err = scheduler.Schedule(ctx, pods)
+				wait()
+			} else {
+				err = scheduler.Schedule(ctx, pods)
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, ctx.DecodePods)
+			require.NotEmpty(t, ctx.PrefillPods)
+			require.NotNil(t, ctx.DecodePods[0].Pod)
+			require.NotNil(t, ctx.PrefillPods[0].Pod)
+
+			if tt.wantSingleCandidate {
+				require.Len(t, ctx.DecodePods, 1)
+				require.Len(t, ctx.PrefillPods, 1)
+			}
+			if tt.wantDecode != "" {
+				require.Equal(t, tt.wantDecode, ctx.DecodePods[0].Pod.Name)
+				require.Equal(t, tt.wantPrefill, ctx.PrefillPods[0].Pod.Name)
+			} else {
+				// Incomplete sticky hint must not early-return a single pinned pair.
+				// Both groups remain valid, so normal scoring should keep both candidates.
+				require.GreaterOrEqual(t, len(ctx.DecodePods), 2,
+					"incomplete sticky hint must not pin; expect normal topN candidates")
+				require.Equal(t, tt.stickyDecode, ctx.StickyPodName)
+				require.Equal(t, tt.stickyPrefill, ctx.StickyPrefillPodName)
+			}
+			if tt.wantStickyCleared {
+				require.Empty(t, ctx.StickyPodName)
+				require.Empty(t, ctx.StickyPrefillPodName)
+			}
+		})
+	}
+}
+
+// TestScheduleStickyPod tests that non-PD scheduling pins the sticky pod. With
+// updatePods, another goroutine updates the sticky pod during Schedule, so that
+// -race fails if the sticky check reads PodInfo.Pod without the PodInfo lock.
+func TestScheduleStickyPod(t *testing.T) {
+	tests := []struct {
+		name       string
+		updatePods bool
+	}{
+		{name: "sticky pod pins and skips score"},
+		{name: "sticky pod pins while the pods are updated", updatePods: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pods := []*datastore.PodInfo{
+				testutil.PodInfoWithEngine("pod-a", "default", "10.0.0.1", ""),
+				testutil.PodInfoWithEngine("pod-b", "default", "10.0.0.2", ""),
+			}
+			store := datastore.New()
+			sched := NewScheduler(store)
+			scheduler := sched.(*SchedulerImpl)
+			chain := newDefaultTestChain(t, store)
+			if tt.updatePods {
+				scheduler = schedulerWithoutFilters(store)
+				// Empty chain: no filters, so the concurrent update lands
+				// before the sticky read instead of being ordered by one.
+				chain = &PluginChain{}
+			}
+			ctx := &framework.Context{
+				Prompt:          &common.ChatMessage{},
+				ModelServerName: types.NamespacedName{Namespace: "default", Name: "test"},
+				ScheduleChain:   chain,
+				StickyPodName:   "pod-b",
+			}
+
+			var err error
+			if tt.updatePods {
+				wait := updatePodsConcurrently(pods[1])
+				err = scheduler.Schedule(ctx, pods)
+				wait()
+			} else {
+				err = scheduler.Schedule(ctx, pods)
+			}
+			require.NoError(t, err)
+			require.Len(t, ctx.BestPods, 1)
+			require.Equal(t, "pod-b", ctx.BestPods[0].GetPod().Name)
+		})
+	}
+}
+
+// newDefaultTestChain builds the default global plugin chain, the same one
+// the router builds when no scheduler section is configured.
+func newDefaultTestChain(t *testing.T, store datastore.Store) *PluginChain {
+	t.Helper()
+	m, err := NewPluginChainManager(store, nil)
+	require.NoError(t, err)
+	return m.globalChain
+}
+
+// schedulerWithoutFilters returns a scheduler with no filter plugins. The
+// filter plugins take the PodInfo lock just before the sticky check, which
+// orders a concurrent update before the read and hides a missing lock from
+// -race. Pair it with an empty ScheduleChain on the context.
+func schedulerWithoutFilters(store datastore.Store) *SchedulerImpl {
+	return &SchedulerImpl{store: store}
+}
+
+// updatePodsConcurrently updates each pod's Pod object from another goroutine,
+// as the ModelServer controller does when a pod changes. Call the returned
+// function after Schedule to wait for the update.
+func updatePodsConcurrently(pods ...*datastore.PodInfo) (wait func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, pod := range pods {
+			pod.UpdatePod(pod.GetPod().DeepCopy(), pod.GetEngine(), pod.GetModelServers())
+		}
+	}()
+	return func() { <-done }
+}
+
+// podsByName returns the pods with the given names, in that order.
+func podsByName(pods []*datastore.PodInfo, names ...string) []*datastore.PodInfo {
+	var found []*datastore.PodInfo
+	for _, name := range names {
+		for _, pod := range pods {
+			if pod.GetPodNamespacedName().Name == name {
+				found = append(found, pod)
+			}
+		}
+	}
+	return found
+}
+
 // TestScheduleNonPDGroupWithEmptyScores tests non-PD scheduling with empty scores
 func TestScheduleNonPDGroupWithEmptyScores(t *testing.T) {
 	store := datastore.New()
-	scheduler := NewScheduler(store, nil).(*SchedulerImpl)
+	sched := NewScheduler(store)
+	scheduler := sched.(*SchedulerImpl)
 
 	ctx := &framework.Context{
 		Prompt:          &common.ChatMessage{},
 		ModelServerName: types.NamespacedName{Namespace: "default", Name: "test"},
+		ScheduleChain:   newDefaultTestChain(t, store),
 		PDGroup:         nil, // Non-PD scheduling
 	}
 
@@ -301,8 +590,7 @@ func TestRunScorePluginsEdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := datastore.New()
-			scheduler := NewScheduler(store, nil).(*SchedulerImpl)
+			scheduler := &SchedulerImpl{store: datastore.New()}
 
 			ctx := &framework.Context{
 				Prompt:          &common.ChatMessage{},
@@ -310,11 +598,95 @@ func TestRunScorePluginsEdgeCases(t *testing.T) {
 			}
 
 			// Should return empty map without panic
-			result := scheduler.RunScorePlugins(tt.pods, ctx)
+			result := scheduler.RunScorePlugins(nil, tt.pods, ctx)
 			assert.NotNil(t, result)
 			assert.Equal(t, 0, len(result))
 		})
 	}
+}
+
+// partialScorer returns only the scores it holds, like kvcache-aware does:
+// nil on a cold cache, and only the pods with cache hits otherwise.
+type partialScorer struct {
+	scores map[*datastore.PodInfo]int
+}
+
+func (p *partialScorer) Name() string { return "partial-scorer" }
+
+func (p *partialScorer) Score(_ *framework.Context, _ []*datastore.PodInfo) map[*datastore.PodInfo]int {
+	return p.scores
+}
+
+// TestRunScorePluginsKeepsUnscoredPods checks that a pod unscored by every plugin remains a candidate with score 0.
+func TestRunScorePluginsKeepsUnscoredPods(t *testing.T) {
+	podA := createTestPodInfo("pod-a")
+	podB := createTestPodInfo("pod-b")
+	filteredOut := createTestPodInfo("pod-filtered-out")
+	pods := []*datastore.PodInfo{podA, podB}
+
+	tests := []struct {
+		name     string
+		plugins  []framework.WeightedScorePlugin
+		expected map[*datastore.PodInfo]int
+	}{
+		{
+			name:     "no score plugins",
+			plugins:  nil,
+			expected: map[*datastore.PodInfo]int{podA: 0, podB: 0},
+		},
+		{
+			name:     "plugin returns nil",
+			plugins:  []framework.WeightedScorePlugin{{Plugin: &partialScorer{}, Weight: 1}},
+			expected: map[*datastore.PodInfo]int{podA: 0, podB: 0},
+		},
+		{
+			name: "plugin scores one pod",
+			plugins: []framework.WeightedScorePlugin{{
+				Plugin: &partialScorer{scores: map[*datastore.PodInfo]int{podA: 100}},
+				Weight: 2,
+			}},
+			expected: map[*datastore.PodInfo]int{podA: 200, podB: 0},
+		},
+		{
+			name: "plugin scores a pod that is not a candidate",
+			plugins: []framework.WeightedScorePlugin{{
+				Plugin: &partialScorer{scores: map[*datastore.PodInfo]int{podA: 100, filteredOut: 100}},
+				Weight: 1,
+			}},
+			expected: map[*datastore.PodInfo]int{podA: 100, podB: 0},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheduler := &SchedulerImpl{store: datastore.New()}
+			ctx := &framework.Context{
+				Prompt:          &common.ChatMessage{},
+				ModelServerName: types.NamespacedName{Namespace: "default", Name: "test"},
+			}
+
+			assert.Equal(t, tt.expected, scheduler.RunScorePlugins(tt.plugins, pods, ctx))
+		})
+	}
+}
+
+// TestScheduleWhenScorePluginReturnsNoScores checks that Schedule still picks
+// the filtered pods when the only score plugin returns nothing.
+func TestScheduleWhenScorePluginReturnsNoScores(t *testing.T) {
+	podA := createTestPodInfo("pod-a")
+	podB := createTestPodInfo("pod-b")
+
+	scheduler := &SchedulerImpl{store: datastore.New()}
+	chain := &PluginChain{scores: []framework.WeightedScorePlugin{{Plugin: &partialScorer{}, Weight: 1}}}
+	ctx := &framework.Context{
+		Prompt:          &common.ChatMessage{Text: "hello"},
+		Model:           "test-model",
+		ModelServerName: types.NamespacedName{Namespace: "default", Name: "test"},
+		ScheduleChain:   chain,
+	}
+
+	require.NoError(t, scheduler.Schedule(ctx, []*datastore.PodInfo{podA, podB}))
+	assert.ElementsMatch(t, []*datastore.PodInfo{podA, podB}, ctx.BestPods)
 }
 
 // Helper function to create test PodInfo
@@ -375,20 +747,27 @@ func TestPDSchedulerFiltersOverloadedDecodePod(t *testing.T) {
 	ctx := &framework.Context{
 		Prompt:          &common.ChatMessage{},
 		ModelServerName: modelServerName,
+		ScheduleChain:   newDefaultTestChain(t, store),
 		PDGroup:         modelServer.Spec.WorkloadSelector.PDGroup,
 	}
 
 	// Expected behavior: the only decode pod exceeds the default threshold of
 	// 10 and must be filtered out before PD pairing.
-	err = NewScheduler(store, nil).Schedule(ctx, pods)
+	sched := NewScheduler(store)
+	err = sched.Schedule(ctx, pods)
 	require.Error(t, err)
 }
 
 // BenchmarkRunScorePlugins measures the scoring loop at default verbosity
 func BenchmarkRunScorePlugins(b *testing.B) {
+	store := datastore.New()
+	m, err := NewPluginChainManager(store, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	scheduler := &SchedulerImpl{store: store}
 	for _, podCount := range []int{8, 32} {
 		b.Run(fmt.Sprintf("pods=%d", podCount), func(b *testing.B) {
-			scheduler := NewScheduler(datastore.New(), nil).(*SchedulerImpl)
 			pods := make([]*datastore.PodInfo, podCount)
 			for i := range pods {
 				pods[i] = createTestPodInfo(fmt.Sprintf("pod-%d", i))
@@ -403,7 +782,7 @@ func BenchmarkRunScorePlugins(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_ = scheduler.RunScorePlugins(pods, ctx)
+				_ = scheduler.RunScorePlugins(m.globalChain.scores, pods, ctx)
 			}
 		})
 	}

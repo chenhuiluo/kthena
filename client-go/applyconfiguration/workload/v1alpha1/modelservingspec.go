@@ -24,14 +24,30 @@ import (
 
 // ModelServingSpecApplyConfiguration represents a declarative configuration of the ModelServingSpec type for use
 // with apply.
+//
+// ModelServingSpec defines the specification of the ModelServing resource.
 type ModelServingSpecApplyConfiguration struct {
-	Replicas             *int32                             `json:"replicas,omitempty"`
-	SchedulerName        *string                            `json:"schedulerName,omitempty"`
-	Plugins              []PluginSpecApplyConfiguration     `json:"plugins,omitempty"`
-	Template             *ServingGroupApplyConfiguration    `json:"template,omitempty"`
-	RolloutStrategy      *RolloutStrategyApplyConfiguration `json:"rolloutStrategy,omitempty"`
-	RecoveryPolicy       *workloadv1alpha1.RecoveryPolicy   `json:"recoveryPolicy,omitempty"`
-	RevisionHistoryLimit *int32                             `json:"revisionHistoryLimit,omitempty"`
+	// Number of ServingGroups. That is the number of instances that run serving tasks
+	// Default to 1.
+	Replicas *int32 `json:"replicas,omitempty"`
+	// SchedulerName defines the name of the scheduler used by ModelServing
+	SchedulerName *string `json:"schedulerName,omitempty"`
+	// Plugins defines optional plugins that customize serving pods or manage
+	// auxiliary resources through controller lifecycle hooks.
+	Plugins []PluginSpecApplyConfiguration `json:"plugins,omitempty"`
+	// BootstrapAccelerateStrategy creates ServingGroups in source-aware batches
+	// for peer-to-peer model weight loading. If unset, creation is unchanged.
+	BootstrapAccelerateStrategy *BootstrapAccelerateStrategyApplyConfiguration `json:"bootstrapAccelerateStrategy,omitempty"`
+	// Template defines the template for ServingGroup
+	Template *ServingGroupApplyConfiguration `json:"template,omitempty"`
+	// RolloutStrategy defines the strategy that will be applied to update replicas
+	RolloutStrategy *RolloutStrategyApplyConfiguration `json:"rolloutStrategy,omitempty"`
+	// RecoveryPolicy defines the recovery policy for the failed Pod to be rebuilt
+	RecoveryPolicy *workloadv1alpha1.RecoveryPolicy `json:"recoveryPolicy,omitempty"`
+	// RevisionHistoryLimit is the maximum number of non-live revisions to retain.
+	// Revisions still referenced by the ModelServing or its workloads do not count
+	// toward this limit.
+	RevisionHistoryLimit *int32 `json:"revisionHistoryLimit,omitempty"`
 }
 
 // ModelServingSpecApplyConfiguration constructs a declarative configuration of the ModelServingSpec type for use with
@@ -66,6 +82,14 @@ func (b *ModelServingSpecApplyConfiguration) WithPlugins(values ...*PluginSpecAp
 		}
 		b.Plugins = append(b.Plugins, *values[i])
 	}
+	return b
+}
+
+// WithBootstrapAccelerateStrategy sets the BootstrapAccelerateStrategy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BootstrapAccelerateStrategy field is set to the value of the last call.
+func (b *ModelServingSpecApplyConfiguration) WithBootstrapAccelerateStrategy(value *BootstrapAccelerateStrategyApplyConfiguration) *ModelServingSpecApplyConfiguration {
+	b.BootstrapAccelerateStrategy = value
 	return b
 }
 

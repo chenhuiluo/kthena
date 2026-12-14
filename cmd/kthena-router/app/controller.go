@@ -23,7 +23,9 @@ import (
 	"strconv"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
@@ -42,6 +44,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kube"
 )
+
+const maxConflictRetries = 5
 
 // Controller 抽象接口,唯一方法 HasSynced() 用于判断所有控制器是否已完成初始缓存同步
 type Controller interface {
@@ -172,7 +176,7 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 		gatewayInformerFactory = gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 
 		// GatewayController: watch Gateway CRD,将 Gateway 的 listener 配置写入 DataStore
-		gatewayController, err = controller.NewGatewayController(gatewayInformerFactory, store)
+		gatewayController, err = controller.NewGatewayController(gatewayInformerFactory, store, gatewayClient)
 		if err != nil {
 			klog.Fatalf("Error creating gateway controller: %s", err.Error())
 		}
@@ -189,7 +193,7 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 			// HTTPRouteController: watch Gateway API 的 HTTPRoute CRD
 			// 将 HTTPRoute 的路由规则 (路径匹配、后端引用) 写入 DataStore
 			// 用于处理非 /v1/ 路径的请求,路由到 InferencePool
-			httpRouteController, err = controller.NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+			httpRouteController, err = controller.NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 			if err != nil {
 				klog.Fatalf("Error creating httproute controller: %s", err.Error())
 			}
@@ -214,7 +218,7 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 			// InferencePool: InferencePoolController 需要同步池子状态
 			cacheSyncs = append(cacheSyncs,
 				kubeInformerFactory.Core().V1().Namespaces().Informer().HasSynced,
-				dynamicInformerFactory.ForResource(inferencev1.SchemeGroupVersion.WithResource("inferencepools")).Informer().HasSynced,
+				dynamicInformerFactory.ForResource(schema.GroupVersion(inferencev1.GroupVersion).WithResource("inferencepools")).Informer().HasSynced,
 			)
 			// 启动 dynamic Informer 的 watch 循环
 			dynamicInformerFactory.Start(stop)
@@ -313,18 +317,22 @@ func (c *aggregatedController) HasSynced() bool {
 // kthena-router 启动时需要确保自己的 GatewayClass 存在,否则 Gateway 无法被绑定
 //
 // 流程:
-//   1. 先 Get 检查是否已存在 → 已存在则直接返回
-//   2. 如果错误不是 NotFound → 返回意外错误
-//   3. NotFound → 创建新的 GatewayClass,ControllerName 设为 kthena-router
-//   4. 如果 Create 返回 AlreadyExists (另一个 router 实例抢先创建了) → 仍算成功
+//  1. 先 Get 检查是否已存在 → 已存在则直接返回
+//  2. 如果错误不是 NotFound → 返回意外错误
+//  3. NotFound → 创建新的 GatewayClass,ControllerName 设为 kthena-router
+//  4. 如果 Create 返回 AlreadyExists (另一个 router 实例抢先创建了) → 仍算成功
+//
+// ensureDefaultGatewayClass creates the default GatewayClass if it doesn't exist
+// and updates its status to Accepted=True.
 func ensureDefaultGatewayClass(gatewayClient gatewayclientset.Interface) error {
 	ctx := context.Background()
 
 	// 检查默认 GatewayClass 是否已存在
-	_, err := gatewayClient.GatewayV1().GatewayClasses().Get(ctx, controller.DefaultGatewayClassName, metav1.GetOptions{})
+	// Check if GatewayClass already exists
+	existing, err := gatewayClient.GatewayV1().GatewayClasses().Get(ctx, controller.DefaultGatewayClassName, metav1.GetOptions{})
 	if err == nil {
 		klog.V(2).Infof("Default GatewayClass %s already exists", controller.DefaultGatewayClassName)
-		return nil
+		return updateGatewayClassStatus(gatewayClient, existing)
 	}
 
 	if !apierrors.IsNotFound(err) {
@@ -342,18 +350,93 @@ func ensureDefaultGatewayClass(gatewayClient gatewayclientset.Interface) error {
 		},
 	}
 
-	_, err = gatewayClient.GatewayV1().GatewayClasses().Create(ctx, gatewayClass, metav1.CreateOptions{})
+	created, err := gatewayClient.GatewayV1().GatewayClasses().Create(ctx, gatewayClass, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			// 另一个 router 实例并发创建了同一个 GatewayClass,属于正常情况
 			klog.V(2).Infof("GatewayClass %s was created by another process", controller.DefaultGatewayClassName)
-			return nil
+			existing, err := gatewayClient.GatewayV1().GatewayClasses().Get(ctx, controller.DefaultGatewayClassName, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("failed to get GatewayClass %s after create race: %w", controller.DefaultGatewayClassName, err)
+			}
+			return updateGatewayClassStatus(gatewayClient, existing)
 		}
 		return fmt.Errorf("failed to create GatewayClass %s: %w", controller.DefaultGatewayClassName, err)
 	}
 
 	klog.Infof("Created default GatewayClass %s", controller.DefaultGatewayClassName)
-	return nil
+	return updateGatewayClassStatus(gatewayClient, created)
+}
+
+// updateGatewayClassStatus patches the GatewayClass status with Accepted=True condition.
+func updateGatewayClassStatus(gatewayClient gatewayclientset.Interface, gatewayClass *gatewayv1.GatewayClass) error {
+	// Verify controller ownership before writing status. A pre-existing class
+	// named "kthena-router" could specify a different controller; writing our
+	// Accepted=True onto it would override that controller's rejection.
+	if string(gatewayClass.Spec.ControllerName) != controller.ControllerName {
+		return fmt.Errorf("GatewayClass %s is not owned by kthena-router controller (controllerName=%s)",
+			controller.DefaultGatewayClassName, gatewayClass.Spec.ControllerName)
+	}
+
+	// Use a conflict-retrying read-modify-write loop: multiple router replicas
+	// starting concurrently can read the same resourceVersion, and one update
+	// will receive a 409 Conflict. Retrying with the latest version prevents
+	// the Conflict from propagating to klog.Fatalf.
+	return retryOnConflict(func() error {
+		ctx := context.Background()
+
+		current, err := gatewayClient.GatewayV1().GatewayClasses().Get(ctx, controller.DefaultGatewayClassName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to get GatewayClass for status update: %w", err)
+		}
+
+		// Re-check ownership after re-reading.
+		if string(current.Spec.ControllerName) != controller.ControllerName {
+			return fmt.Errorf("GatewayClass %s is not owned by kthena-router controller",
+				controller.DefaultGatewayClassName)
+		}
+
+		existingAccepted := apimeta.FindStatusCondition(current.Status.Conditions, string(gatewayv1.GatewayClassConditionStatusAccepted))
+		if existingAccepted != nil && existingAccepted.Status == metav1.ConditionTrue {
+			return nil
+		}
+
+		updated := current.DeepCopy()
+		now := metav1.Now()
+		apimeta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{
+			Type:               string(gatewayv1.GatewayClassConditionStatusAccepted),
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: updated.Generation,
+			LastTransitionTime: now,
+			Reason:             string(gatewayv1.GatewayClassReasonAccepted),
+			Message:            "GatewayClass is accepted by kthena-router controller",
+		})
+
+		_, err = gatewayClient.GatewayV1().GatewayClasses().UpdateStatus(ctx, updated, metav1.UpdateOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to update GatewayClass %s status: %w", controller.DefaultGatewayClassName, err)
+		}
+
+		klog.Infof("Updated GatewayClass %s status: Accepted=True", controller.DefaultGatewayClassName)
+		return nil
+	})
+}
+
+// retryOnConflict retries the given function on HTTP 409 Conflict errors,
+// up to maxRetries times. This handles concurrent status updates safely.
+func retryOnConflict(fn func() error) error {
+	var lastErr error
+	for i := 0; i < maxConflictRetries; i++ {
+		lastErr = fn()
+		if lastErr == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(lastErr) {
+			return lastErr
+		}
+		klog.V(2).Infof("Conflict during status update, retrying (attempt %d/%d)", i+1, maxConflictRetries)
+	}
+	return lastErr
 }
 
 // ensureDefaultGateway 创建默认 Gateway (命名空间级资源)
@@ -361,15 +444,15 @@ func ensureDefaultGatewayClass(gatewayClient gatewayclientset.Interface) error {
 // kthena-router 启动时需要确保默认 Gateway 存在,否则请求无法被路由
 //
 // 流程:
-//   1. 确定命名空间: 优先从 POD_NAMESPACE 环境变量读取 (K8s Downward API 注入),
-//      不存在则回退到 "default"
-//   2. 解析 defaultPort 字符串为整数端口号
-//   3. Get 检查是否已存在 → 已存在则直接返回
-//   4. NotFound → 创建新的 Gateway,配置 HTTP listener:
-//      - 端口: 使用 router 的 --port 参数 (默认 8080)
-//      - 协议: HTTP
-//      - 允许路由来源: 所有命名空间 (NamespacesFromAll)
-//      - Hostname: nil (匹配所有主机名)
+//  1. 确定命名空间: 优先从 POD_NAMESPACE 环境变量读取 (K8s Downward API 注入),
+//     不存在则回退到 "default"
+//  2. 解析 defaultPort 字符串为整数端口号
+//  3. Get 检查是否已存在 → 已存在则直接返回
+//  4. NotFound → 创建新的 Gateway,配置 HTTP listener:
+//     - 端口: 使用 router 的 --port 参数 (默认 8080)
+//     - 协议: HTTP
+//     - 允许路由来源: 所有命名空间 (NamespacesFromAll)
+//     - Hostname: nil (匹配所有主机名)
 func ensureDefaultGateway(gatewayClient gatewayclientset.Interface, defaultPort string) error {
 	ctx := context.Background()
 	// 默认命名空间,如果 Pod 上注入了 POD_NAMESPACE 则使用实际命名空间
@@ -413,7 +496,7 @@ func ensureDefaultGateway(gatewayClient gatewayclientset.Interface, defaultPort 
 				{
 					Name:     gatewayv1.SectionName("default"), // listener 名称
 					Port:     gatewayv1.PortNumber(port),       // 监听端口 (来自 --port 参数)
-					Protocol: gatewayv1.HTTPProtocolType,      // 仅支持 HTTP 协议
+					Protocol: gatewayv1.HTTPProtocolType,       // 仅支持 HTTP 协议
 					AllowedRoutes: &gatewayv1.AllowedRoutes{
 						Namespaces: &gatewayv1.RouteNamespaces{From: &namespacesFromAll}, // 允许所有命名空间的路由
 					},

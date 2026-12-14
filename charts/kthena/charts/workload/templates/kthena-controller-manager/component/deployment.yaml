@@ -24,6 +24,8 @@ spec:
           args:
             {{- toYaml .Values.controllerManager.image.args | nindent 12 }}
             - --enable-webhook={{ .Values.controllerManager.webhook.enabled }}
+            - --enable-eviction-webhook={{ .Values.controllerManager.evictionWebhook.enabled }}
+            - --eviction-tracker-ttl={{ .Values.controllerManager.evictionWebhook.trackerTTLSeconds }}s
             - --cert-secret-name={{ .Values.controllerManager.webhook.tls.certSecretName }}
             - --service-name={{ .Values.controllerManager.webhook.tls.serviceName }}
             {{- if .Values.controllerManager.controllers }}
@@ -44,6 +46,9 @@ spec:
             {{- end }}
             {{- if .Values.controllerManager.autoscalingSyncPeriodSeconds }}
             - --autoscaling-sync-period-seconds={{ .Values.controllerManager.autoscalingSyncPeriodSeconds }}
+            {{- end }}
+            {{- if .Values.controllerManager.modelExpressServerAddress }}
+            - --modelexpress-server-address={{ .Values.controllerManager.modelExpressServerAddress }}
             {{- end }}
           imagePullPolicy: {{ .Values.controllerManager.image.pullPolicy }}
           resources:
@@ -81,3 +86,7 @@ spec:
             secretName: {{ .Values.controllerManager.webhook.tls.certSecretName }}
             optional: true
       serviceAccountName: kthena-controller-manager
+      {{- with .Values.controllerManager.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

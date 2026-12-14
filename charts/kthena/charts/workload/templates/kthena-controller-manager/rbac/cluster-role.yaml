@@ -67,6 +67,7 @@ rules:
       - deletecollection
       - get
       - list
+      - patch
       - watch
   - apiGroups:
       - ""
@@ -84,6 +85,17 @@ rules:
       - get
       - create
       - update
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - create
+      - get
+      - list
+      - update
+      - patch
+      - watch
   - apiGroups:
       - workload.serving.volcano.sh
     resources:
@@ -118,6 +130,7 @@ rules:
       - delete
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - scheduling.volcano.sh

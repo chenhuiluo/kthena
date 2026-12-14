@@ -45,6 +45,7 @@ func NewAutoscaler(autoscalePolicy *workload.AutoscalingPolicy) *Autoscaler {
 			Config:    autoscalePolicy.Spec.HomogeneousTarget,
 			Namespace: autoscalePolicy.Namespace,
 			Generations: Generations{
+				AutoscalePolicyUID:        autoscalePolicy.UID,
 				AutoscalePolicyGeneration: autoscalePolicy.Generation,
 			},
 		},
@@ -52,7 +53,8 @@ func NewAutoscaler(autoscalePolicy *workload.AutoscalingPolicy) *Autoscaler {
 }
 
 func (autoscaler *Autoscaler) NeedUpdate(autoscalePolicy *workload.AutoscalingPolicy) bool {
-	return autoscaler.Meta.Generations.AutoscalePolicyGeneration != autoscalePolicy.Generation
+	return autoscaler.Meta.AutoscalePolicyUID != autoscalePolicy.UID ||
+		autoscaler.Meta.AutoscalePolicyGeneration != autoscalePolicy.Generation
 }
 
 func (autoscaler *Autoscaler) UpdateAutoscalePolicy(autoscalePolicy *workload.AutoscalingPolicy) {
@@ -63,22 +65,22 @@ func (autoscaler *Autoscaler) UpdateAutoscalePolicy(autoscalePolicy *workload.Au
 }
 
 func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCount int32) (int32, error) {
-	unreadyInstancesCount, readyInstancesMetrics, externalMetrics, err := autoscaler.Collector.UpdateMetrics(ctx, podLister, autoscaler.Meta.Config.Target.MetricSources)
+	unreadyInstancesCountByMetric, readyInstancesMetrics, externalMetrics, err := autoscaler.Collector.UpdateMetrics(ctx, podLister, autoscaler.Meta.Config.Target.MetricSources)
 	if err != nil {
 		klog.Errorf("update metrics error: %v", err)
 		return -1, err
 	}
 	result := scaleOneTarget(scaleOneTargetInput{
-		Status:                autoscaler.Status,
-		Behavior:              &autoscalePolicy.Spec.Behavior,
-		MinReplicas:           autoscaler.Meta.Config.MinReplicas,
-		MaxReplicas:           autoscaler.Meta.Config.MaxReplicas,
-		CurrentReplicas:       currentInstancesCount,
-		TolerancePercent:      autoscalePolicy.Spec.TolerancePercent,
-		MetricTargets:         autoscaler.Collector.MetricTargets,
-		UnreadyInstancesCount: unreadyInstancesCount,
-		ReadyInstancesMetrics: readyInstancesMetrics,
-		ExternalMetrics:       externalMetrics,
+		Status:                        autoscaler.Status,
+		Behavior:                      &autoscalePolicy.Spec.Behavior,
+		MinReplicas:                   autoscaler.Meta.Config.MinReplicas,
+		MaxReplicas:                   autoscaler.Meta.Config.MaxReplicas,
+		CurrentReplicas:               currentInstancesCount,
+		TolerancePercent:              autoscalePolicy.Spec.TolerancePercent,
+		MetricTargets:                 autoscaler.Collector.MetricTargets,
+		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
+		ReadyInstancesMetrics:         readyInstancesMetrics,
+		ExternalMetrics:               externalMetrics,
 	})
 	if result.Skip {
 		klog.InfoS("skip recommended instances")
@@ -91,16 +93,16 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 }
 
 type scaleOneTargetInput struct {
-	Status                *Status
-	Behavior              *workload.AutoscalingPolicyBehavior
-	MinReplicas           int32
-	MaxReplicas           int32
-	CurrentReplicas       int32
-	TolerancePercent      int32
-	MetricTargets         algorithm.Metrics
-	UnreadyInstancesCount int32
-	ReadyInstancesMetrics algorithm.Metrics
-	ExternalMetrics       algorithm.Metrics
+	Status                        *Status
+	Behavior                      *workload.AutoscalingPolicyBehavior
+	MinReplicas                   int32
+	MaxReplicas                   int32
+	CurrentReplicas               int32
+	TolerancePercent              int32
+	MetricTargets                 algorithm.Metrics
+	UnreadyInstancesCountByMetric map[string]int32
+	ReadyInstancesMetrics         map[string][]algorithm.Metrics
+	ExternalMetrics               algorithm.Metrics
 }
 
 type scaleOneTargetResult struct {
@@ -110,16 +112,20 @@ type scaleOneTargetResult struct {
 	Skip                bool
 }
 
+// scaleOneTarget computes the replicas for one target. Its only history write is
+// the one-time seed of the stabilization windows. Results are recorded by
+// recordScaleOneTargetResult.
 func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
+	input.Status.RecordInitialRecommendation(input.CurrentReplicas)
 	instancesAlgorithm := algorithm.RecommendedInstancesAlgorithm{
-		MinInstances:          input.MinReplicas,
-		MaxInstances:          input.MaxReplicas,
-		CurrentInstancesCount: input.CurrentReplicas,
-		Tolerance:             float64(input.TolerancePercent) * 0.01,
-		MetricTargets:         input.MetricTargets,
-		UnreadyInstancesCount: input.UnreadyInstancesCount,
-		ReadyInstancesMetrics: []algorithm.Metrics{input.ReadyInstancesMetrics},
-		ExternalMetrics:       input.ExternalMetrics,
+		MinInstances:                  input.MinReplicas,
+		MaxInstances:                  input.MaxReplicas,
+		CurrentInstancesCount:         input.CurrentReplicas,
+		Tolerance:                     float64(input.TolerancePercent) * 0.01,
+		MetricTargets:                 input.MetricTargets,
+		UnreadyInstancesCountByMetric: input.UnreadyInstancesCountByMetric,
+		ReadyInstancesMetrics:         input.ReadyInstancesMetrics,
+		ExternalMetrics:               input.ExternalMetrics,
 	}
 	recommendedReplicas, skip := instancesAlgorithm.GetRecommendedInstances()
 	if skip {

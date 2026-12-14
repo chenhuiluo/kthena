@@ -30,12 +30,15 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
+	informers "github.com/volcano-sh/kthena/client-go/informers/externalversions"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/util"
 	autoscalerwebhook "github.com/volcano-sh/kthena/pkg/autoscaler/webhook"
 	"github.com/volcano-sh/kthena/pkg/controller"
 	modelboosterwebhook "github.com/volcano-sh/kthena/pkg/model-booster-controller/webhook"
 	modelservingwebhook "github.com/volcano-sh/kthena/pkg/model-serving-controller/webhook"
 	webhookcert "github.com/volcano-sh/kthena/pkg/webhook/cert"
+	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -66,14 +69,16 @@ import (
 
 // webhookConfig webhook server 配置
 type webhookConfig struct {
-	tlsCertFile    string
-	tlsPrivateKey  string
-	port           int
-	webhookTimeout int
-	certSecretName string
-	serviceName    string
-	kubeAPIQPS     float32
-	kubeAPIBurst   int
+	tlsCertFile        string
+	tlsPrivateKey      string
+	port               int
+	webhookTimeout     int
+	certSecretName     string
+	serviceName        string
+	kubeAPIQPS         float32
+	kubeAPIBurst       int
+	enableEviction     bool
+	evictionTrackerTTL time.Duration
 }
 
 // main 进程入口: 解析 flag → 起 webhook goroutine → SetupController 阻塞运行。
@@ -101,6 +106,8 @@ func main() {
 	pflag.IntVar(&wc.webhookTimeout, "webhook-timeout", 30, "Timeout for webhook operations in seconds")
 	pflag.StringVar(&wc.certSecretName, "cert-secret-name", "kthena-controller-manager-webhook-certs", "Name of the secret to store auto-generated certificates")
 	pflag.StringVar(&wc.serviceName, "service-name", "kthena-controller-manager-webhook", "Service name for the webhook server")
+	pflag.BoolVar(&wc.enableEviction, "enable-eviction-webhook", false, "If true, pods/eviction webhook protection will be used. Default is false")
+	pflag.DurationVar(&wc.evictionTrackerTTL, "eviction-tracker-ttl", 60*time.Second, "TTL for in-memory eviction disruption tracker entries")
 	pflag.BoolVar(&cc.EnableLeaderElection, "leader-elect", false, "Enable leader election for controller. "+
 		"Enabling this will ensure there is only one active controller. Default is false.")
 	pflag.IntVar(&cc.Workers, "workers", 5, "number of workers to run. Default is 5")
@@ -111,6 +118,8 @@ func main() {
 	pflag.IntVar(&cc.DebugPort, "debug-port", 0, "Port for debug server to dump internal cache. If 0, debug server is disabled.")
 	pflag.IntVar(&cc.AutoscalingSyncPeriodSeconds, "autoscaling-sync-period-seconds", util.AutoscalingSyncPeriodSeconds,
 		"Reconcile interval in seconds for the autoscaler. Smaller values react faster to traffic spikes but increase API server load. 0 falls back to the default (15).")
+	pflag.StringVar(&cc.ModelExpressServerAddress, "modelexpress-server-address", "",
+		"host:port of the ModelExpress server injected as MX_SERVER_ADDRESS into engine containers of ModelServings using bootstrapAccelerateStrategy. Empty leaves the variable unset.")
 	pflag.Parse()
 
 	cc.Controllers = parseControllers(controllers)
@@ -157,13 +166,13 @@ func ensureWebhookCertificate(ctx context.Context, kubeClient kubernetes.Interfa
 // setupWebhook 启动统一的 webhook server(校验+变更, 一个 mux 多路由):
 //
 // 流程:
-//   1. InClusterConfig + 设 QPS/Burst, 建 kubeClient
-//   2. CA bundle 三级优先级: Secret → 已有证书文件 → 自动生成(写回 Secret + 更新 webhook config CA)
-//   3. 注册路由: /validate-workload-...-modelserving(ModelServing 校验)
-//      /validate/modelbooster + /mutate/modelbooster(ModelBooster 校验/变更)
-//      /validate/autoscalingpolicy + /mutate/autoscalingpolicy(AutoscalingPolicy 校验/变更)
-//      /healthz(健康检查)
-//   4. waitForCertsReady 等证书文件就位 → ListenAndServeTLS 启动 → 等 ctx 退出优雅关闭
+//  1. InClusterConfig + 设 QPS/Burst, 建 kubeClient
+//  2. CA bundle 三级优先级: Secret → 已有证书文件 → 自动生成(写回 Secret + 更新 webhook config CA)
+//  3. 注册路由: /validate-workload-...-modelserving(ModelServing 校验)
+//     /validate/modelbooster + /mutate/modelbooster(ModelBooster 校验/变更)
+//     /validate/autoscalingpolicy + /mutate/autoscalingpolicy(AutoscalingPolicy 校验/变更)
+//     /healthz(健康检查)
+//  4. waitForCertsReady 等证书文件就位 → ListenAndServeTLS 启动 → 等 ctx 退出优雅关闭
 //
 // why 统一一个 mux: 三个 CRD 的 webhook 共用一个进程+端口, 减少部署复杂度。
 func setupWebhook(ctx context.Context, wc webhookConfig) error {
@@ -183,6 +192,12 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 	kubeClient, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		klog.Fatalf("failed to create kubeClient: %v", err)
+		return err
+	}
+
+	kthenaClient, err := clientset.NewForConfig(cfg)
+	if err != nil {
+		klog.Fatalf("failed to create kthenaClient: %v", err)
 		return err
 	}
 
@@ -219,10 +234,28 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 		}
 	}
 
+	kubeInformerFactory := kubeinformers.NewSharedInformerFactory(kubeClient, 0)
+	kthenaInformerFactory := informers.NewSharedInformerFactory(kthenaClient, 0)
+
+	podInformer := kubeInformerFactory.Core().V1().Pods()
+	msInformer := kthenaInformerFactory.Workload().V1alpha1().ModelServings()
+
+	go kubeInformerFactory.Start(ctx.Done())
+	go kthenaInformerFactory.Start(ctx.Done())
+
 	mux := http.NewServeMux()
 
 	modelServingValidator := modelservingwebhook.NewModelServingValidator()
+	lwsMutator := modelservingwebhook.NewLWSMutator()
 	mux.HandleFunc("/validate-workload-ai-v1alpha1-modelserving", modelServingValidator.Handle)
+	mux.HandleFunc("/mutate/leaderworkerset", lwsMutator.Handle)
+
+	if wc.enableEviction {
+		evictionHandler := modelservingwebhook.NewEvictionHandler(kubeClient, kthenaClient, podInformer.Lister(), msInformer.Lister(), wc.evictionTrackerTTL)
+		mux.HandleFunc("/validate-eviction", evictionHandler.Handle)
+	} else {
+		mux.HandleFunc("/validate-eviction", modelservingwebhook.AllowEviction)
+	}
 
 	modelValidator := modelboosterwebhook.NewModelValidator()
 	modelMutator := modelboosterwebhook.NewModelMutator()

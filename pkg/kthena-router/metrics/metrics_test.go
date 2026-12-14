@@ -178,9 +178,22 @@ func TestPrefixCacheEviction(t *testing.T) {
 	}
 }
 
+func TestAccessLogClaimMissing(t *testing.T) {
+	m := DefaultMetrics
+	const field = "metricstest_claim_missing"
+
+	before := counterVal(t, &m.AccessLogClaimMissingTotal, field)
+	m.RecordAccessLogClaimMissing(field)
+	m.RecordAccessLogClaimMissing(field)
+	if got := counterVal(t, &m.AccessLogClaimMissingTotal, field) - before; got != 2 {
+		t.Errorf("claim missing delta = %v, want 2", got)
+	}
+}
+
 func TestPrefixCacheEntriesProvider(t *testing.T) {
 	m := DefaultMetrics
-	m.SetPrefixCacheEntriesProvider(func() float64 { return 42 })
+	unregister := m.RegisterPrefixCacheEntriesProvider(func() float64 { return 42 })
+	defer unregister()
 
 	dm := &dto.Metric{}
 	if err := m.PrefixCacheEntries.Write(dm); err != nil {
@@ -188,6 +201,36 @@ func TestPrefixCacheEntriesProvider(t *testing.T) {
 	}
 	if got := dm.GetGauge().GetValue(); got != 42 {
 		t.Errorf("entries gauge = %v, want 42", got)
+	}
+}
+
+func TestPrefixCacheEntriesProvidersSumAndUnregister(t *testing.T) {
+	m := DefaultMetrics
+	unregisterA := m.RegisterPrefixCacheEntriesProvider(func() float64 { return 10 })
+	unregisterB := m.RegisterPrefixCacheEntriesProvider(func() float64 { return 32 })
+
+	gauge := func() float64 {
+		dm := &dto.Metric{}
+		if err := m.PrefixCacheEntries.Write(dm); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		return dm.GetGauge().GetValue()
+	}
+
+	// Multiple live instances (one per profile chain) are summed.
+	if got := gauge(); got != 42 {
+		t.Errorf("entries gauge = %v, want 42 (10 + 32)", got)
+	}
+
+	// A closed chain's provider stops contributing without disturbing others.
+	unregisterA()
+	if got := gauge(); got != 32 {
+		t.Errorf("entries gauge after unregister = %v, want 32", got)
+	}
+
+	unregisterB()
+	if got := gauge(); got != 0 {
+		t.Errorf("entries gauge with no providers = %v, want 0", got)
 	}
 }
 
@@ -306,6 +349,29 @@ func TestRequestRecorderFlushesInputTokensAsUnresolved(t *testing.T) {
 
 	if got := counterVal(t, &m.TokensTotal, model, path, TokenTypeInput, DestinationLabelValueNone, BackendTypeUnresolved, DestinationLabelValueNone, DestinationLabelValueNone) - before; got != 7 {
 		t.Errorf("unresolved input token delta = %v, want 7", got)
+	}
+}
+
+func TestRequestRecorderAttributesTokensToThePathSelectedDuringRouting(t *testing.T) {
+	m := DefaultMetrics
+	const model = "metricstest-recorder-selected-path"
+	const selectedPath = "/custom"
+	r := NewRequestMetricsRecorder(m, model, UnknownPath)
+
+	selectedBefore := counterVal(t, &m.TokensTotal, model, selectedPath, TokenTypeInput, DestinationLabelValueNone, BackendTypeUnresolved, DestinationLabelValueNone, DestinationLabelValueNone)
+	fallbackBefore := counterVal(t, &m.TokensTotal, model, UnknownPath, TokenTypeInput, DestinationLabelValueNone, BackendTypeUnresolved, DestinationLabelValueNone, DestinationLabelValueNone)
+
+	// Input tokens are measured before routing, so the path selected while
+	// routing must also apply to them.
+	r.RecordInputTokens(5)
+	r.SetPathLabel(selectedPath)
+	r.BindDestination(DestinationLabels{})
+
+	if got := counterVal(t, &m.TokensTotal, model, selectedPath, TokenTypeInput, DestinationLabelValueNone, BackendTypeUnresolved, DestinationLabelValueNone, DestinationLabelValueNone) - selectedBefore; got != 5 {
+		t.Errorf("input token delta on the selected path = %v, want 5", got)
+	}
+	if got := counterVal(t, &m.TokensTotal, model, UnknownPath, TokenTypeInput, DestinationLabelValueNone, BackendTypeUnresolved, DestinationLabelValueNone, DestinationLabelValueNone) - fallbackBefore; got != 0 {
+		t.Errorf("input token delta on the fallback path = %v, want 0", got)
 	}
 }
 

@@ -24,9 +24,40 @@ import (
 
 // RolloutStrategyApplyConfiguration represents a declarative configuration of the RolloutStrategy type for use
 // with apply.
+//
+// RolloutStrategy defines the strategy that the ModelServing controller
+// will use to perform replica updates.
 type RolloutStrategyApplyConfiguration struct {
-	Type                       *workloadv1alpha1.RolloutStrategyType         `json:"type,omitempty"`
+	// Type selects the granularity of rolling updates. Supported values are
+	// ServingGroupRollingUpdate and RoleRollingUpdate. It defaults to
+	// ServingGroupRollingUpdate.
+	//
+	// ServingGroupRollingUpdate uses rolloutStrategy.rollingUpdateConfiguration;
+	// rolling update settings on individual Roles do not take effect.
+	// RoleRollingUpdate uses the rolling update configuration on each Role;
+	// rolloutStrategy.rollingUpdateConfiguration is allowed but ignored.
+	// Kthena performs RoleRollingUpdate across all ServingGroups at the same time.
+	// Therefore, we recommend using it only in scenarios with a single ServingGroup.
+	Type *workloadv1alpha1.RolloutStrategyType `json:"type,omitempty"`
+	// UpdateMethod selects how outdated ServingGroups or Roles are moved to the desired revision.
+	// Supported values are Recreate (default) and InPlace.
+	//
+	// InPlace patches container images on existing Pods when only regular-container images change.
+	// Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why.
+	UpdateMethod *workloadv1alpha1.UpdateMethod `json:"updateMethod,omitempty"`
+	// ProgressDeadlineSeconds is the maximum time for a ServingGroup or Role instance updated in place to become ready on the target image.
+	// After it passes, unfinished Pods are handled according to RecoveryPolicy.
+	// It only applies to in-place updates, and defaults to 1800 seconds.
+	ProgressDeadlineSeconds *int32 `json:"progressDeadlineSeconds,omitempty"`
+	// RollingUpdateConfiguration configures ServingGroupRollingUpdate.
+	// When type is RoleRollingUpdate, these settings are ignored; configure
+	// maxUnavailable, maxSurge, and partition on each Role instead.
 	RollingUpdateConfiguration *RollingUpdateConfigurationApplyConfiguration `json:"rollingUpdateConfiguration,omitempty"`
+	// RoleCoordination defines the cross-Role coordination parameters to be used
+	// when type is RoleRollingUpdate.
+	RoleCoordination *RoleCoordinationApplyConfiguration `json:"roleCoordination,omitempty"`
+	// EvictionStrategy defines the protection policy during node eviction.
+	EvictionStrategy *EvictionStrategySpecApplyConfiguration `json:"evictionStrategy,omitempty"`
 }
 
 // RolloutStrategyApplyConfiguration constructs a declarative configuration of the RolloutStrategy type for use with
@@ -43,10 +74,42 @@ func (b *RolloutStrategyApplyConfiguration) WithType(value workloadv1alpha1.Roll
 	return b
 }
 
+// WithUpdateMethod sets the UpdateMethod field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the UpdateMethod field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithUpdateMethod(value workloadv1alpha1.UpdateMethod) *RolloutStrategyApplyConfiguration {
+	b.UpdateMethod = &value
+	return b
+}
+
+// WithProgressDeadlineSeconds sets the ProgressDeadlineSeconds field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ProgressDeadlineSeconds field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithProgressDeadlineSeconds(value int32) *RolloutStrategyApplyConfiguration {
+	b.ProgressDeadlineSeconds = &value
+	return b
+}
+
 // WithRollingUpdateConfiguration sets the RollingUpdateConfiguration field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the RollingUpdateConfiguration field is set to the value of the last call.
 func (b *RolloutStrategyApplyConfiguration) WithRollingUpdateConfiguration(value *RollingUpdateConfigurationApplyConfiguration) *RolloutStrategyApplyConfiguration {
 	b.RollingUpdateConfiguration = value
+	return b
+}
+
+// WithRoleCoordination sets the RoleCoordination field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RoleCoordination field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithRoleCoordination(value *RoleCoordinationApplyConfiguration) *RolloutStrategyApplyConfiguration {
+	b.RoleCoordination = value
+	return b
+}
+
+// WithEvictionStrategy sets the EvictionStrategy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EvictionStrategy field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithEvictionStrategy(value *EvictionStrategySpecApplyConfiguration) *RolloutStrategyApplyConfiguration {
+	b.EvictionStrategy = value
 	return b
 }

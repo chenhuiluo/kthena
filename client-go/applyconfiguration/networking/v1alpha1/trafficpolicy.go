@@ -25,9 +25,25 @@ import (
 // TrafficPolicyApplyConfiguration represents a declarative configuration of the TrafficPolicy type for use
 // with apply.
 type TrafficPolicyApplyConfiguration struct {
-	Timeout        *v1.Duration                      `json:"timeout,omitempty"`
-	Retry          *RetryApplyConfiguration          `json:"retry,omitempty"`
+	// Timeout bounds how long the router waits for the backend to start responding,
+	// covering connection setup, sending the request and waiting for the response
+	// headers. It does not bound inference response bodies, so a streamed response
+	// may run longer. Connector setup exchanges may use the timeout for their
+	// complete response. By default, there is no timeout.
+	Timeout *v1.Duration `json:"timeout,omitempty"`
+	// The retry policy for the inference request.
+	Retry *RetryApplyConfiguration `json:"retry,omitempty"`
+	// ConnectionPool configures the upstream HTTP connection pool used when
+	// forwarding to this ModelServer's pods. When omitted, a shared default
+	// pool is used. Each ModelServer that sets this gets its own isolated pool.
 	ConnectionPool *ConnectionPoolApplyConfiguration `json:"connectionPool,omitempty"`
+	// SessionSticky pins requests with the same extracted session key to the same
+	// backend Pod of this ModelServer for a TTL. Nil or omitted disables session
+	// affinity for this ModelServer. It does not override ModelRoute weighted
+	// selection among ModelServers.
+	SessionSticky *SessionStickyApplyConfiguration `json:"sessionSticky,omitempty"`
+	// LoadBalancer configures load-balancing behavior for this ModelServer.
+	LoadBalancer *LoadBalancerApplyConfiguration `json:"loadBalancer,omitempty"`
 }
 
 // TrafficPolicyApplyConfiguration constructs a declarative configuration of the TrafficPolicy type for use with
@@ -57,5 +73,21 @@ func (b *TrafficPolicyApplyConfiguration) WithRetry(value *RetryApplyConfigurati
 // If called multiple times, the ConnectionPool field is set to the value of the last call.
 func (b *TrafficPolicyApplyConfiguration) WithConnectionPool(value *ConnectionPoolApplyConfiguration) *TrafficPolicyApplyConfiguration {
 	b.ConnectionPool = value
+	return b
+}
+
+// WithSessionSticky sets the SessionSticky field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SessionSticky field is set to the value of the last call.
+func (b *TrafficPolicyApplyConfiguration) WithSessionSticky(value *SessionStickyApplyConfiguration) *TrafficPolicyApplyConfiguration {
+	b.SessionSticky = value
+	return b
+}
+
+// WithLoadBalancer sets the LoadBalancer field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LoadBalancer field is set to the value of the last call.
+func (b *TrafficPolicyApplyConfiguration) WithLoadBalancer(value *LoadBalancerApplyConfiguration) *TrafficPolicyApplyConfiguration {
+	b.LoadBalancer = value
 	return b
 }

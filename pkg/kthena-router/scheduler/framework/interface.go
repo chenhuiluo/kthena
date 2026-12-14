@@ -17,6 +17,8 @@ limitations under the License.
 package framework
 
 import (
+	"context"
+
 	"k8s.io/apimachinery/pkg/types"
 
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -48,6 +50,11 @@ import (
 // 它是贯穿整个调度管线的唯一数据载体 — router 在进入 Schedule() 前构建,
 // 插件从中读取所需信息(模型名/prompt/会话), 调度结果再写回给上层 proxy 使用。
 type Context struct {
+	// RequestContext is the context of the client request. It is canceled when
+	// the client disconnects, so that plugins stop the work they do for it.
+	// A nil value is treated as context.Background().
+	RequestContext context.Context
+
 	// Model: 请求的模型名 (来自请求体 "model" 字段), 用于匹配 ModelRoute/ModelServer
 	Model string
 	// Prompt: 请求的 prompt 内容, 供 prefix-cache/kvcache-aware 计算 hash 用
@@ -75,8 +82,45 @@ type Context struct {
 	// 2. 同构/PD 聚合模式: Schedule() 填充 BestPods(Top5), 上层 proxy() 逐个尝试代理
 	BestPods []*datastore.PodInfo
 
+	// StickyPodName pins aggregated scheduling or the PD Decode Pod if it survives filters.
+	StickyPodName string
+	// StickyPrefillPodName completes the PD pair identified by StickyPodName.
+	StickyPrefillPodName string
+
 	// MetricsRecorder: 指标记录器, 插件可记录延迟/命中率等指标
 	MetricsRecorder *metrics.RequestMetricsRecorder
+
+	// KVCacheBlockHashes holds the KV block hashes kvcache-aware computed for
+	// the prompt once KVCacheBlockHashesComputed is set. PD scheduling scores
+	// pods several times for one request, and the prompt is tokenized, or
+	// rendered with its media, on the first call only. It is empty when the
+	// prompt could not be tokenized.
+	KVCacheBlockHashes         []uint64
+	KVCacheBlockHashesComputed bool
+
+	// ScheduleChain is the plugin chain this scheduling round uses; the
+	// router resolves it (profile chain or global chain) before Schedule
+	// and RunPostHooks reads it back. Must not be nil when Schedule runs.
+	ScheduleChain ScheduleChain
+}
+
+// WeightedScorePlugin pairs a score plugin with the weight its chain
+// configuration assigns it for aggregation.
+type WeightedScorePlugin struct {
+	Plugin ScorePlugin
+	Weight int
+}
+
+// ScheduleChain is the request-scoped handle to the plugin chain in use.
+type ScheduleChain interface {
+	// Filters returns the chain's filter plugins.
+	Filters() []FilterPlugin
+	// Scores returns the chain's score plugins with their weights.
+	Scores() []WeightedScorePlugin
+	// PreScheduleHooks returns the chain's pre-schedule hooks.
+	PreScheduleHooks() []PreScheduleHook
+	// PostScheduleHooks returns the chain's post-schedule hooks.
+	PostScheduleHooks() []PostScheduleHook
 }
 
 // ScorePlugin 对通过过滤的 Pod 打分 (软偏好)。
@@ -96,10 +140,23 @@ type FilterPlugin interface {
 	Filter(ctx *Context, pods []*datastore.PodInfo) []*datastore.PodInfo
 }
 
+// PreScheduleHook is executed before the scoring round, once per schedule.
+type PreScheduleHook interface {
+	Name() string
+	PreSchedule(ctx *Context)
+}
+
 // PostScheduleHook 在请求代理成功后执行后处理 (对应 kube-scheduler 的 PostBind)。
 // 如 prefix-cache 插件在此把 prompt hash 写入 LRU 缓存, 供后续同前缀请求命中。
 // 参数 index 是本次代理在 TopN 列表中的索引, 用于定位实际使用的 Pod。
 type PostScheduleHook interface {
 	Name() string
 	PostSchedule(ctx *Context, index int)
+}
+
+// PluginCloser is implemented by plugins that hold per-chain resources
+// (background workers, store callbacks). The PluginChainManager closes the plugins
+// of replaced or deleted chains. Close must be idempotent.
+type PluginCloser interface {
+	Close() error
 }

@@ -210,7 +210,8 @@ func (mc *ModelBoosterController) deleteModelBooster(obj any) {
 // move the current state of the cluster closer to the desired state.
 // reconcile 一键部署主流程: ModelBooster → ModelServing+ModelServer+ModelRoute。
 // 依次: setInitCondition → setProcessing → createOrUpdateModelServing → ModelServer → ModelRoute
-//   → isModelServingActive(等 ModelServing 全部 Available) → setActiveCondition。任一步失败置 Failed。
+//
+//	→ isModelServingActive(等 ModelServing 全部 Available) → setActiveCondition。任一步失败置 Failed。
 func (mc *ModelBoosterController) reconcile(ctx context.Context, namespaceAndName string) error {
 	namespace, name, err := cache.SplitMetaNamespaceKey(namespaceAndName)
 	if err != nil {

@@ -45,7 +45,7 @@ const (
 	ManageBy            = workload.GroupName + "/managed-by"
 	RevisionLabelKey    = workload.GroupName + "/revision"
 	// OwnerUIDKey model-uid label, ModelServer.WorkloadSelector.MatchLabels 据此选中本 ModelBooster 的 Pod
-	OwnerUIDKey         = workload.GroupName + "/model-uid"
+	OwnerUIDKey = workload.GroupName + "/model-uid"
 )
 
 func ReplaceEmbeddedPlaceholders(s string, values *map[string]interface{}) (string, error) {

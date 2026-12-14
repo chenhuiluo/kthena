@@ -27,8 +27,10 @@ import (
 
 // ModelRouteApplyConfiguration represents a declarative configuration of the ModelRoute type for use
 // with apply.
+//
+// ModelRoute is the Schema for the Modelroutes API.
 type ModelRouteApplyConfiguration struct {
-	v1.TypeMetaApplyConfiguration    `json:",inline"`
+	v1.TypeMetaApplyConfiguration    `json:""`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	Spec                             *ModelRouteSpecApplyConfiguration    `json:"spec,omitempty"`
 	Status                           *networkingv1alpha1.ModelRouteStatus `json:"status,omitempty"`
@@ -44,6 +46,7 @@ func ModelRoute(name, namespace string) *ModelRouteApplyConfiguration {
 	b.WithAPIVersion("networking.serving.volcano.sh/v1alpha1")
 	return b
 }
+
 func (b ModelRouteApplyConfiguration) IsApplyConfiguration() {}
 
 // WithKind sets the Kind field in the declarative configuration to the given value

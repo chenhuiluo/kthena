@@ -18,8 +18,11 @@ package plugins
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
+	listerv1 "k8s.io/client-go/listers/core/v1"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
@@ -36,21 +39,75 @@ import (
 // 【已有插件】lws-standard-labels(LWS 兼容, 注标准标签)、demo(示例)。
 // =============================================================================
 
+// HookResult describes the outcome of a ModelServing sync hook invocation.
+type HookResult struct {
+	// RequeueAfter requests re-enqueuing the ModelServing after the given duration.
+	// A zero or non-positive duration means do not requeue.
+	RequeueAfter time.Duration
+	// Err contains the error returned by the hook, if any.
+	Err error
+	// Continue indicates whether reconciliation should proceed when Err is non-nil.
+	Continue bool
+}
+
 // HookRequest 插件钩子调用的上下文: 当前 ModelServing/ServingGroup/Role/Pod 信息
 type HookRequest struct {
-	ModelServing *workloadv1alpha1.ModelServing
-	ServingGroup string
-	RoleName     string
-	RoleID       string
-	IsEntry      bool
-	Pod          *corev1.Pod
+	ModelServing  *workloadv1alpha1.ModelServing
+	ServingGroup  string
+	RoleName      string
+	RoleID        string
+	RoleIndex     int
+	Role          *workloadv1alpha1.Role
+	IsEntry       bool
+	Pod           *corev1.Pod
+	KubeClient    kubernetes.Interface
+	ServiceLister listerv1.ServiceLister
+	// Cleanup retains auxiliary UID targets across retries of one Role deletion.
+	Cleanup *RoleCleanup
 }
 
 // Plugin 定义插件可实现的 Pod 生命周期钩子。
 type Plugin interface {
 	Name() string
+	// OnModelServingSync is invoked on each ModelServing reconcile before ServingGroups and Roles are synced.
+	OnModelServingSync(ctx context.Context, req *HookRequest) HookResult
 	// OnPodCreate 在控制器创建 Pod 前调用, 可原地改 req.Pod
 	OnPodCreate(ctx context.Context, req *HookRequest) error
 	// OnPodReady 在控制器观测到 Pod RunningAndReady 后调用
 	OnPodReady(ctx context.Context, req *HookRequest) error
+	// OnRoleSync idempotently ensures resources for an active Role.
+	OnRoleSync(ctx context.Context, req *HookRequest) error
+	// OnRoleDelete deletes resources associated with a Role. It must not wait for
+	// the underlying resources to disappear.
+	OnRoleDelete(ctx context.Context, req *HookRequest) error
+}
+
+// BasePlugin provides default no-op implementations for all Plugin lifecycle hooks.
+// Plugins can embed BasePlugin and override only the hooks they need.
+type BasePlugin struct{}
+
+func (BasePlugin) OnModelServingSync(_ context.Context, _ *HookRequest) HookResult {
+	return HookResult{}
+}
+
+func (BasePlugin) OnPodCreate(_ context.Context, _ *HookRequest) error {
+	return nil
+}
+
+func (BasePlugin) OnPodReady(_ context.Context, _ *HookRequest) error {
+	return nil
+}
+
+func (BasePlugin) OnRoleSync(_ context.Context, _ *HookRequest) error {
+	return nil
+}
+
+func (BasePlugin) OnRoleDelete(_ context.Context, _ *HookRequest) error {
+	return nil
+}
+
+// InPlaceUpdatePlugin is implemented by plugins whose Pod mutations stay valid after an in-place image patch.
+// Without it, outdated ServingGroups are recreated instead.
+type InPlaceUpdatePlugin interface {
+	SupportsInPlaceUpdate() bool
 }

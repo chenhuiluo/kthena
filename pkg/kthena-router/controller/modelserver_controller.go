@@ -21,13 +21,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -192,6 +192,23 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 		return err
 	}
 
+	// Refresh the per-ModelServer upstream transport to match the current
+	// connectionPool config. Update is a no-op when the config is unchanged.
+	var cp *aiv1alpha1.ConnectionPool
+	if ms.Spec.TrafficPolicy != nil {
+		cp = ms.Spec.TrafficPolicy.ConnectionPool
+	}
+	c.transportRegistry.Update(utils.GetNamespaceName(ms), cp)
+
+	if len(ms.Spec.Endpoints) > 0 {
+		return SyncStaticEndpoints(c.store, ms)
+	}
+
+	if ms.Spec.WorkloadSelector == nil {
+		klog.Warningf("model server %s specifies neither workloadSelector nor endpoints, skipping", key)
+		return nil
+	}
+
 	selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: ms.Spec.WorkloadSelector.MatchLabels})
 	if err != nil {
 		return fmt.Errorf("invalid selector: %v", err)
@@ -202,7 +219,7 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 		return err
 	}
 
-	pods := sets.NewWithLength[types.NamespacedName](len(podList))
+	pods := make(sets.Set[types.NamespacedName], len(podList))
 	for _, pod := range podList {
 		if isPodReady(pod) {
 			pods.Insert(utils.GetNamespaceName(pod))
@@ -210,14 +227,6 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 	}
 
 	_ = c.store.AddOrUpdateModelServer(ms, pods)
-
-	// Refresh the per-ModelServer upstream transport to match the current
-	// connectionPool config. Update is a no-op when the config is unchanged.
-	var cp *aiv1alpha1.ConnectionPool
-	if ms.Spec.TrafficPolicy != nil {
-		cp = ms.Spec.TrafficPolicy.ConnectionPool
-	}
-	c.transportRegistry.Update(utils.GetNamespaceName(ms), cp)
 
 	// Bind every ready pod selected by this ModelServer. Pods that already have
 	// an entry in the store get the binding appended so their runtime metrics and
@@ -264,6 +273,13 @@ func (c *ModelServerController) syncPodHandler(key string) error {
 		return err
 	}
 
+	// Terminating Pods stay tracked (in-flight metrics keep being scraped) and
+	// are excluded from candidates by the store queries; the store is cleared
+	// by the object-delete event above.
+	if pod.DeletionTimestamp != nil {
+		return c.addOrUpdatePod(pod)
+	}
+
 	if !isPodReady(pod) {
 		_ = c.store.DeletePod(types.NamespacedName{Namespace: namespace, Name: name})
 		return nil
@@ -282,6 +298,10 @@ func (c *ModelServerController) addOrUpdatePod(pod *corev1.Pod) error {
 
 	servers := []*aiv1alpha1.ModelServer{}
 	for _, item := range modelServers {
+		// ModelServers backed by static endpoints do not select cluster pods.
+		if item.Spec.WorkloadSelector == nil || len(item.Spec.Endpoints) > 0 {
+			continue
+		}
 		selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: item.Spec.WorkloadSelector.MatchLabels})
 		if err != nil || !selector.Matches(labels.Set(pod.Labels)) {
 			continue

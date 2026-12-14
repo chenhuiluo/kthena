@@ -21,10 +21,11 @@ import (
 	"os"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
 
-	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/accesslog"
 )
 
 // =============================================================================
@@ -63,8 +64,35 @@ import (
 
 // RouterConfiguration 路由器顶层配置, 含调度器与鉴权两部分
 type RouterConfiguration struct {
-	Scheduler SchedulerConfiguration `yaml:"scheduler"`
-	Auth      AuthenticationConfig   `yaml:"auth"`
+	Scheduler     SchedulerConfiguration `yaml:"scheduler"`
+	Auth          AuthenticationConfig   `yaml:"auth"`
+	SessionSticky *SessionStickyConfig   `yaml:"sessionSticky,omitempty"`
+	AccessLog     AccessLogConfig        `yaml:"accessLog,omitempty"`
+}
+
+// AccessLogConfig holds access-log options that do not fit the ACCESS_LOG_*
+// environment variables, which keep controlling enablement, format and output.
+type AccessLogConfig struct {
+	// IncludeUpstreamUsage records the input and cached-input token counts the
+	// upstream reports in its usage as upstream_input_tokens and
+	// cached_input_tokens.
+	IncludeUpstreamUsage bool `yaml:"includeUpstreamUsage"`
+	// ClaimFields maps access log field names to top-level JWT claim names.
+	// Values are taken only from a JWT the router has validated.
+	ClaimFields map[string]string `yaml:"claimFields,omitempty"`
+}
+
+// SessionStickyConfig selects the session affinity backing store for the router.
+type SessionStickyConfig struct {
+	// Backend is "memory" (default) or "redis".
+	Backend string              `yaml:"backend"`
+	Redis   *SessionStickyRedis `yaml:"redis,omitempty"`
+}
+
+// SessionStickyRedis holds Redis connection settings for shared session stickiness.
+// TODO(FAUST-BENCHOU): Support Redis password via a Kubernetes Secret reference when auth is required.
+type SessionStickyRedis struct {
+	Address string `yaml:"address"`
 }
 
 // SchedulerConfiguration 调度器配置: 启用的插件列表 + 各插件参数
@@ -150,6 +178,9 @@ func ParseRouterConfig(configMapPath string) (*RouterConfiguration, error) {
 		klog.Errorf("failed to Unmarshal routerConfiguration: %v", err)
 		return nil, fmt.Errorf("failed to Unmarshal routerConfiguration: %v", err)
 	}
+	if err := accesslog.ValidateClaimFields(routerConfig.AccessLog.ClaimFields); err != nil {
+		return nil, fmt.Errorf("invalid accessLog.claimFields: %w", err)
+	}
 	return &routerConfig, nil
 }
 
@@ -161,83 +192,30 @@ func LoadSchedulerConfig(schedulerConfig *SchedulerConfiguration) (map[string]in
 	if schedulerConfig == nil {
 		return nil, nil, nil, fmt.Errorf("schedulerConfig is nil")
 	}
-
-	scorePluginMap, filterPlugins, err := unmarshalPlugins(schedulerConfig)
-	if err != nil {
-		klog.Errorf("failed to Unmarshal Plugins: %v", err)
-		return nil, nil, nil, fmt.Errorf("failed to Unmarshal Plugins: %v", err)
+	scorePluginMap := make(map[string]int, len(schedulerConfig.Plugins.Score.Enabled))
+	for i, plugin := range schedulerConfig.Plugins.Score.Enabled {
+		if _, exists := scorePluginMap[plugin.Name]; exists {
+			return nil, nil, nil, fmt.Errorf("plugins.Score.enabled[%d]: duplicate score plugin %q", i, plugin.Name)
+		}
+		scorePluginMap[plugin.Name] = plugin.Weight
 	}
 
-	// 处理 random 插件冲突: random 与其他 Score 共存时移除 random
-	scorePluginMap = handleRandomPluginConflicts(scorePluginMap)
-
-	pluginsArgMap, err := unmarshalPluginsConfig(schedulerConfig)
-	if err != nil {
-		klog.Errorf("failed to Unmarshal PluginsConfig: %v", err)
-		return nil, nil, nil, fmt.Errorf("failed to Unmarshal PluginsConfig: %v", err)
+	// 处理 random 插件冲突: random 与其他 Score 插件共存时移除 random
+	filterPlugins := schedulerConfig.Plugins.Filter.Enabled
+	seenFilters := sets.New[string]()
+	for i, name := range filterPlugins {
+		if seenFilters.Has(name) {
+			return nil, nil, nil, fmt.Errorf("plugins.Filter.enabled[%d]: duplicate filter plugin %q", i, name)
+		}
+		seenFilters.Insert(name)
 	}
 
+	pluginsArgMap := make(map[string]runtime.RawExtension, len(schedulerConfig.PluginConfig))
+	for i, plugin := range schedulerConfig.PluginConfig {
+		if _, exists := pluginsArgMap[plugin.Name]; exists {
+			return nil, nil, nil, fmt.Errorf("pluginConfig[%d]: duplicate pluginConfig entry for %q", i, plugin.Name)
+		}
+		pluginsArgMap[plugin.Name] = plugin.Args
+	}
 	return scorePluginMap, filterPlugins, pluginsArgMap, nil
-}
-
-// handleRandomPluginConflicts 检查 random 插件是否与其他 Score 插件共存。
-//
-// why: random 是随机打分, 仅用于测试/压测。若与 least-request/prefix-cache 等有意义插件混用,
-//   随机分会污染加权总分 — 一个本该被调度到 prefix 命中 Pod 的请求可能被 random 推到任意 Pod,
-//   "智能调度"失去意义。故 random 必须独立使用, 混用时自动移除并告警。
-func handleRandomPluginConflicts(scorePluginMap map[string]int) map[string]int {
-	const randomPluginName = "random"
-
-	// Check if random plugin exists using direct map lookup
-	_, hasRandomPlugin := scorePluginMap[randomPluginName]
-
-	// Check if there are other plugins besides random
-	hasOtherScorePlugins := len(scorePluginMap) > 1 && hasRandomPlugin
-
-	// If both random and other score plugins are configured, remove random plugin and warn
-	if hasRandomPlugin && hasOtherScorePlugins {
-		klog.Warningf("Random plugin is configured along with other score plugins. Random plugin will be removed as it should be used independently. " +
-			"Mixing random scores with meaningful scores defeats the purpose of intelligent scheduling.")
-
-		delete(scorePluginMap, randomPluginName)
-	}
-
-	return scorePluginMap
-}
-
-// unmarshalPlugins 从配置提取插件启用列表:
-//   Score.Enabled  → map[name]weight (权重参与加权打分)
-//   Filter.Enabled → []name (Filter 无权重, 串联执行)
-func unmarshalPlugins(schedulerConfig *SchedulerConfiguration) (map[string]int, []string, error) {
-	var filterPlugins []string
-	scorePluginMap := make(map[string]int)
-	if len(schedulerConfig.Plugins.Score.Enabled) > 0 {
-		for _, plugin := range schedulerConfig.Plugins.Score.Enabled {
-			scorePluginMap[plugin.Name] = plugin.Weight
-		}
-	}
-
-	if len(schedulerConfig.Plugins.Filter.Enabled) > 0 {
-		filterPlugins = schedulerConfig.Plugins.Filter.Enabled
-	}
-	return scorePluginMap, filterPlugins, nil
-}
-
-// unmarshalPluginsConfig 从 pluginConfig 提取各插件参数 → map[name]RawExtension
-// 参数是原始 JSON, 透传给各插件的 New 函数自行 unmarshal (如 prefix-cache 的 blockSize 等)
-func unmarshalPluginsConfig(schedulerConfig *SchedulerConfiguration) (map[string]runtime.RawExtension, error) {
-	pluginsArgMap := make(map[string]runtime.RawExtension)
-
-	if len(schedulerConfig.PluginConfig) > 0 {
-		for _, pluginArg := range schedulerConfig.PluginConfig {
-			if pluginArg.Name == plugins.LeastLatencyPluginName {
-				if err := plugins.ValidateLeastLatencyArgs(pluginArg.Args); err != nil {
-					return nil, fmt.Errorf("invalid %s plugin configuration: %w", pluginArg.Name, err)
-				}
-			}
-			pluginsArgMap[pluginArg.Name] = pluginArg.Args
-		}
-	}
-
-	return pluginsArgMap, nil
 }

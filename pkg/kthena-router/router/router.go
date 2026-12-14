@@ -17,7 +17,6 @@ limitations under the License.
 package router
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -53,6 +52,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/conf"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/sessionsticky"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
 )
 
@@ -65,7 +65,81 @@ const (
 
 	successfulRequestFinishReason = "successful_request"
 	failedRequestFinishReason     = "request_failed"
+	clientCancelledFinishReason   = "client_cancelled"
+	clientCancelledStatusCode     = 499
+	serverShutdownFinishReason    = "server_shutdown"
 )
+
+// ErrForcedDrain identifies cancellation caused by the router forcibly
+// closing active requests after the graceful-drain timeout.
+var ErrForcedDrain = errors.New("router forced drain timeout")
+
+type requestContextCancellationError struct {
+	err error
+}
+
+func (e *requestContextCancellationError) Error() string {
+	return e.err.Error()
+}
+
+func (e *requestContextCancellationError) Unwrap() error {
+	return e.err
+}
+
+func markRequestContextCancellation(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return &requestContextCancellationError{err: err}
+	}
+	return err
+}
+
+func classifyRequestContextCancellation(c *gin.Context, requestErr error) {
+	if errors.Is(context.Cause(c.Request.Context()), ErrForcedDrain) {
+		klog.V(4).Infof(
+			"request cancelled by forced drain reqID: %s: %v",
+			c.Request.Header.Get("x-request-id"),
+			requestErr,
+		)
+
+		c.Set("finishReason", serverShutdownFinishReason)
+		if !c.Writer.Written() {
+			c.Status(http.StatusServiceUnavailable)
+		}
+		accesslog.SetError(c, serverShutdownFinishReason, requestErr.Error())
+		accesslog.SetErrorOrigin(c, "router")
+		return
+	}
+
+	klog.V(4).Infof(
+		"client request cancelled reqID: %s: %v",
+		c.Request.Header.Get("x-request-id"),
+		requestErr,
+	)
+
+	c.Set("finishReason", clientCancelledFinishReason)
+	if !c.Writer.Written() {
+		c.Status(clientCancelledStatusCode)
+	}
+	accesslog.SetError(c, clientCancelledFinishReason, requestErr.Error())
+	accesslog.SetErrorOrigin(c, "client")
+}
+
+func markClientRequestCancellation(c *gin.Context) error {
+	requestErr := c.Request.Context().Err()
+	if !errors.Is(requestErr, context.Canceled) {
+		return nil
+	}
+
+	return markRequestContextCancellation(requestErr)
+}
+
+// renderableAPIs maps the paths of the APIs the engine can render a prompt of
+// to those APIs.
+var renderableAPIs = map[string]common.API{
+	"/v1/chat/completions": common.APIChatCompletions,
+	"/v1/responses":        common.APIResponses,
+	"/v1/messages":         common.APIMessages,
+}
 
 func requestFinishReason(c *gin.Context) string {
 	if reason, exists := c.Get("finishReason"); exists {
@@ -96,7 +170,11 @@ var EnableFairnessScheduling = getEnvBool("ENABLE_FAIRNESS_SCHEDULING", false)
 var EnableSessionBoost = getEnvBool("ENABLE_SESSION_BOOST", false)
 
 type Router struct {
+	// apiExtension is nil unless a feature such as the batch API installs one.
+	apiExtension APIExtension
+
 	scheduler       scheduler.Scheduler
+	chainManager    *scheduler.PluginChainManager
 	authenticator   *auth.JWTAuthenticator
 	store           datastore.Store
 	loadRateLimiter *ratelimit.TokenRateLimiter
@@ -121,6 +199,16 @@ type Router struct {
 	// waiting indefinitely for backend capacity. It defaults to 30s; a non-positive
 	// value disables the timeout (the request is bounded only by client disconnect).
 	sessionBoostTimeout time.Duration
+
+	sessionStickyStore sessionsticky.Store
+
+	// includeUpstreamUsage records upstream-reported input and cached-input
+	// token counts in the access log (accessLog.includeUpstreamUsage).
+	includeUpstreamUsage bool
+
+	// claimFields reads accessLog.claimFields from the validated JWT; nil when
+	// no claim field is configured or none could be logged.
+	claimFields *accesslog.ClaimFieldExtractor
 }
 
 // ActiveRequestCount returns the number of requests currently being handled by the router.
@@ -168,6 +256,16 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 		klog.Fatalf("failed to parse router config: %v", err)
 	}
 
+	chainManager, err := scheduler.NewPluginChainManager(store, routerConfig)
+	if err != nil {
+		klog.Fatalf("plugin chain manager: %v", err)
+	}
+
+	sessionStickyStore, err := sessionsticky.NewStore(routerConfig.SessionSticky)
+	if err != nil {
+		klog.Fatalf("session sticky store: %v", err)
+	}
+
 	// Initialize access logger with configuration from environment variables
 	accessLogConfig := &accesslog.AccessLoggerConfig{
 		Enabled: true,
@@ -198,11 +296,18 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 	if err != nil {
 		klog.Fatalf("failed to create access logger: %v", err)
 	}
+	authenticator := auth.NewJWTAuthenticator(routerConfig)
+	for _, note := range inactiveAccessLogOptions(routerConfig.AccessLog, accessLogConfig.Enabled, authenticator.IsEnabled()) {
+		klog.Info(note)
+	}
+	claimFields := newClaimFieldExtractor(routerConfig.AccessLog, accessLogConfig.Enabled, authenticator.IsEnabled(),
+		metricsInstance.RecordAccessLogClaimMissing)
 
 	return &Router{
 		store:             store,
-		scheduler:         scheduler.NewScheduler(store, routerConfig),
-		authenticator:     auth.NewJWTAuthenticator(routerConfig),
+		scheduler:         scheduler.NewScheduler(store),
+		chainManager:      chainManager,
+		authenticator:     authenticator,
 		loadRateLimiter:   loadRateLimiter,
 		accessLogger:      accessLogger,
 		metrics:           metricsInstance,
@@ -214,7 +319,76 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 		requestNumWeight:  parseEnvFloat("FAIRNESS_PRIORITY_REQUEST_NUM_WEIGHT", 0.0),
 
 		sessionBoostTimeout: parseSessionBoostTimeout(),
+		sessionStickyStore:  sessionStickyStore,
+
+		includeUpstreamUsage: routerConfig.AccessLog.IncludeUpstreamUsage,
+		claimFields:          claimFields,
 	}
+}
+
+// inactiveAccessLogOptions explains each configured accessLog option that
+// takes no effect: with access logging disabled nothing is logged, and claim
+// fields are read only from a JWT the router validated, so they need JWT
+// authentication.
+func inactiveAccessLogOptions(cfg conf.AccessLogConfig, accessLogEnabled, jwtEnabled bool) []string {
+	var notes []string
+	if cfg.IncludeUpstreamUsage && !accessLogEnabled {
+		notes = append(notes, "accessLog.includeUpstreamUsage is set but access logging is disabled; upstream usage is not logged")
+	}
+	if len(cfg.ClaimFields) > 0 {
+		if !accessLogEnabled {
+			notes = append(notes, "accessLog.claimFields is set but access logging is disabled; claim fields are not logged")
+		}
+		if !jwtEnabled {
+			notes = append(notes, "accessLog.claimFields is set but JWT authentication is disabled (auth.jwksUri is empty); claim fields are not logged")
+		}
+	}
+	return notes
+}
+
+// newClaimFieldExtractor returns the extractor for cfg.ClaimFields, or nil
+// when no claim field is configured or inactiveAccessLogOptions explains why
+// none can be logged; claims are then neither read nor counted as missing.
+func newClaimFieldExtractor(cfg conf.AccessLogConfig, accessLogEnabled, jwtEnabled bool,
+	onMissing func(field string)) *accesslog.ClaimFieldExtractor {
+	if !accessLogEnabled || !jwtEnabled {
+		return nil
+	}
+	return accesslog.NewClaimFieldExtractor(cfg.ClaimFields, onMissing)
+}
+
+// recordUpstreamUsage copies the upstream-reported input and cached-input
+// token counts from usage into the access log when includeUpstreamUsage is
+// set and the request is a Chat Completions or Completions request. A count
+// the upstream did not report is left out of the log.
+func (r *Router) recordUpstreamUsage(accessCtx *accesslog.AccessLogContext, usage providers.TokenUsage) {
+	if !r.includeUpstreamUsage || !isUpstreamUsagePath(accessCtx.Path) {
+		return
+	}
+	accessCtx.SetUpstreamUsage(
+		reportedTokenCount(usage.PromptTokens, usage.PromptTokensReported),
+		reportedTokenCount(usage.CachedPromptTokens, usage.CachedPromptTokensReported),
+	)
+}
+
+// isUpstreamUsagePath reports whether p, the client-facing path recorded by
+// the access-log middleware, is an API whose upstream usage is logged. Other
+// /v1/* paths reaching a model server, such as /v1/embeddings, are parsed with
+// the same OpenAI usage parser but are not covered yet.
+func isUpstreamUsagePath(p string) bool {
+	return p == "/v1/chat/completions" || p == "/v1/completions"
+}
+
+func reportedTokenCount(count int, reported bool) *int {
+	if !reported {
+		return nil
+	}
+	return &count
+}
+
+// PluginChainManager exposes the router's plugin chain manager for the controllers.
+func (r *Router) PluginChainManager() *scheduler.PluginChainManager {
+	return r.chainManager
 }
 
 const defaultQueueTimeout = 60 * time.Second
@@ -271,6 +445,19 @@ func (r *Router) calculateRequestPriority(userID, modelName string) float64 {
 	return priority
 }
 
+// APIExtension serves OpenAI endpoints that are not model requests, such as the batch API.
+type APIExtension interface {
+	// Handles reports whether the extension answers this method and path.
+	Handles(method, path string) bool
+	// Serve answers one request that Handles accepted.
+	Serve(c *gin.Context)
+}
+
+// SetAPIExtension installs an extension; call it before the listeners start.
+func (r *Router) SetAPIExtension(extension APIExtension) {
+	r.apiExtension = extension
+}
+
 type ModelRequest map[string]interface{}
 
 func (r *Router) HandlerFunc() gin.HandlerFunc {
@@ -282,6 +469,13 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 		if c.Request.Method == http.MethodGet &&
 			(c.Request.URL.Path == "/v1/models" || c.Request.URL.Path == "/models") {
 			r.ListModels(c)
+			return
+		}
+
+		// An extension is only offered /v1/ paths, the ones authentication covers.
+		if r.apiExtension != nil && strings.HasPrefix(c.Request.URL.Path, "/v1/") &&
+			r.apiExtension.Handles(c.Request.Method, c.Request.URL.Path) {
+			r.apiExtension.Serve(c)
 			return
 		}
 
@@ -302,7 +496,7 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 		c.Set("model", modelName)
 
 		// Create metrics recorder for this request
-		path := c.Request.URL.Path
+		path := requestPathLabel(c)
 		hasModel := r.store.HasModel(modelName)
 		metricsModel := metrics.UnknownModel
 		if hasModel {
@@ -327,6 +521,10 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusNotFound, "prompt not found")
 			c.Set("finishReason", "prompt_parsing")
 			return
+		}
+		if api, ok := renderableAPIs[c.Request.URL.Path]; ok {
+			prompt.Request = modelRequest
+			prompt.API = api
 		}
 		// Store parsed prompt to avoid re-parsing in doLoadbalance.
 		c.Set(PromptKey, prompt)
@@ -415,6 +613,11 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 		}
 
 		if err := r.handleFairnessScheduling(c, modelRequest, requestID, modelName); err != nil {
+			var requestCancellation *requestContextCancellationError
+			if errors.As(err, &requestCancellation) {
+				return
+			}
+
 			accesslog.SetError(c, "scheduling", err.Error())
 			c.Set("finishReason", "scheduling")
 			return
@@ -431,6 +634,7 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 	var modelServerName types.NamespacedName
 	var modelTarget datastore.ModelTarget
 	var modelRoute *v1alpha1.ModelRoute
+	var matchedRule *v1alpha1.Rule
 	var modelServer *v1alpha1.ModelServer
 	var inferencePoolFullName string
 
@@ -447,13 +651,17 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 
 	var isLora bool
 	var err error
-	// Try to match ModelRoute first
-	modelTarget, isLora, modelRoute, err = r.store.MatchModelTarget(modelName, c.Request, gatewayKey)
+	modelTarget, isLora, modelRoute, matchedRule, err = r.store.MatchModelTarget(modelName, c.Request, gatewayKey)
 	if err != nil {
 		accesslog.SetError(c, "model_route_matching", fmt.Sprintf("failed to match model route target: %v", err))
 	}
 
 	if err == nil && strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+		// The matched ModelRoute serves this request. Attribute it to the `uri`
+		// match value of the rule that matched, so /v1 paths other than the
+		// router-owned endpoints keep a bounded label instead of "other".
+		setRequestPathLabel(c, modelRouteURIMatchValue(matchedRule))
+
 		if modelTarget.Kind == datastore.ModelTargetKindExternalModelProvider {
 			provider := r.store.GetExternalModelProvider(modelTarget.Name)
 			if provider == nil {
@@ -472,6 +680,12 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 			}
 			accesslog.SetRequestRouting(c, modelRouteName, "", "")
 			if err := r.proxyExternalProvider(c, c.Request, provider, modelRequest, modelName); err != nil {
+				var requestCancellation *requestContextCancellationError
+				if errors.As(err, &requestCancellation) {
+					classifyRequestContextCancellation(c, requestCancellation.err)
+					return requestCancellation
+				}
+
 				klog.Errorf("external provider request failed reqID: %s: %v", c.Request.Header.Get("x-request-id"), err)
 				var proxyErr *externalProxyError
 				if errors.As(err, &proxyErr) {
@@ -627,7 +841,19 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		upstreamModelForMetrics = *modelServer.Spec.Model
 	}
 
+	var stickySpec *v1alpha1.SessionSticky
+	var sessionKey, stickyStoreKey string
+	var stickyBinding sessionsticky.Binding
+	var stickyBindingOK bool
+	stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingOK = r.lookupSessionStickyBinding(c, modelServer)
+	stickyBindingFound := stickyBindingOK
+	// PD sticky requires a complete Prefill/Decode binding; aggregated uses Pod only.
+	if stickyBindingOK && pdGroup != nil {
+		stickyBindingOK = stickyBinding.ValidPD()
+	}
+
 	ctx := &framework.Context{
+		RequestContext:  c.Request.Context(),
 		Model:           modelName,
 		Prompt:          prompt,
 		SessionID:       sessionID,
@@ -636,13 +862,47 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		PDGroup:         pdGroup,
 		MetricsRecorder: metricsRecorder,
 	}
+	// Resolve and acquire the plugin chain here (the ModelServer object is
+	// already at hand) and carry it on the context; Schedule and RunPostHooks
+	// reuse it. AcquireProfile marks the chain in use atomically with the
+	// lookup, so a chain returned here is guaranteed not retired/closed by a
+	// concurrent profile update or delete. A ModelServer without a profile
+	// reference serves on the global chain; a broken reference fails the
+	// request instead of falling back.
+	chain, resolveErr := r.chainManager.AcquireProfile(modelServer)
+	if resolveErr != nil {
+		klog.V(4).Infof("model %s: modelserver %s: failed to resolve scheduler profile: %v",
+			modelName, modelServer.Name, resolveErr)
+		accesslog.SetError(c, "scheduling", resolveErr.Error())
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable,
+			fmt.Sprintf("failed to resolve scheduler profile: %v", resolveErr))
+		return fmt.Errorf("failed to resolve scheduler profile: %w", resolveErr)
+	}
+
+	// Released when doLoadbalance returns — RunPostHooks runs inside
+	// this call stack, so the close of a replaced chain waits until
+	// every in-flight request finished its post hooks.
+	defer chain.Release()
+	ctx.ScheduleChain = chain
+
+	if stickyBindingOK {
+		ctx.StickyPodName = stickyBinding.Pod
+		ctx.StickyPrefillPodName = stickyBinding.PrefillPod
+	}
 
 	err = r.scheduler.Schedule(ctx, pods)
 	if err != nil {
 		accesslog.SetError(c, "scheduling", fmt.Sprintf("can't schedule to target pod: %v", err))
-		c.AbortWithStatusJSON(http.StatusBadRequest, fmt.Sprintf("can't schedule to target pod: %v", err))
+		// Schedule fails when no pod can take this request right now: every pod
+		// was filtered out (least-request: all saturated; lora-affinity: none has
+		// the model loaded), the PD model server has no decode pods or no valid
+		// prefill-decode pair, or the model server went away mid-request. None of
+		// these is a problem with the request, so answer 503 like the
+		// no-available-pods case above.
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, fmt.Sprintf("can't schedule to target pod: %v", err))
 		return fmt.Errorf("can't schedule to target pod: %v", err)
 	}
+	r.finalizeSessionSticky(c, ctx, stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingFound, modelServerName.Name)
 
 	// Set complete request routing information in access log
 	modelServerFullName := ""
@@ -671,11 +931,12 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		backendName = inferencePoolFullName
 	}
 	accesslog.SetBackendInfo(c, backendType, backendName, upstreamModel)
+	modelIsRegistered := r.store.HasModel(modelName)
 	destination := metrics.DestinationLabels{
 		ModelRoute:    modelRouteName,
 		BackendType:   backendType,
 		BackendName:   backendName,
-		UpstreamModel: upstreamModel,
+		UpstreamModel: upstreamModelLabelForMetrics(modelServer, modelName, isLora, modelIsRegistered),
 	}
 	if recorder, exists := c.Get("metricsRecorder"); exists {
 		if rec, ok := recorder.(*metrics.RequestMetricsRecorder); ok {
@@ -686,11 +947,20 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 	req := c.Request
 	upstreamTimeout := upstreamTimeoutFor(modelServer)
 	if err := r.proxyModelEndpoint(c, req, ctx, modelRequest, port, upstreamTimeout); err != nil {
+		var requestCancellation *requestContextCancellationError
+		if errors.As(err, &requestCancellation) {
+			requestErr := requestCancellation.err
+			classifyRequestContextCancellation(c, requestErr)
+			return requestErr
+		}
+
 		klog.Errorf("request failed reqID: %s: %v", c.Request.Header.Get("x-request-id"), err)
 		accesslog.SetError(c, "proxy", "request processing failed")
+
 		if !c.Writer.Written() {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, "request processing failed")
 		}
+
 		return err
 	}
 	return nil
@@ -711,6 +981,83 @@ func (r *Router) transportFor(name types.NamespacedName) *http.Transport {
 		return nil
 	}
 	return r.transportRegistry.Get(name)
+}
+
+func sessionStickyFromModelServer(ms *v1alpha1.ModelServer) *v1alpha1.SessionSticky {
+	if ms == nil || ms.Spec.TrafficPolicy == nil {
+		return nil
+	}
+	return ms.Spec.TrafficPolicy.SessionSticky
+}
+
+func (r *Router) lookupSessionStickyBinding(c *gin.Context, modelServer *v1alpha1.ModelServer) (
+	stickySpec *v1alpha1.SessionSticky, sessionKey, stickyStoreKey string, binding sessionsticky.Binding, ok bool,
+) {
+	stickySpec = sessionStickyFromModelServer(modelServer)
+	if stickySpec == nil || r.sessionStickyStore == nil {
+		return stickySpec, "", "", sessionsticky.Binding{}, false
+	}
+	sessionKey, stickyStoreKey, binding, ok = sessionsticky.LookupBinding(
+		c,
+		types.NamespacedName{Namespace: modelServer.Namespace, Name: modelServer.Name},
+		stickySpec,
+		r.sessionStickyStore,
+	)
+	return stickySpec, sessionKey, stickyStoreKey, binding, ok
+}
+
+// finalizeSessionSticky runs post-schedule session affinity bookkeeping (clear stale bindings, commit winner).
+func (r *Router) finalizeSessionSticky(
+	c *gin.Context,
+	ctx *framework.Context,
+	stickySpec *v1alpha1.SessionSticky,
+	sessionKey, stickyStoreKey string,
+	prev sessionsticky.Binding,
+	prevOK bool,
+	selectedModelServer string,
+) {
+	// No backing store or session key could not be resolved from the request.
+	if r.sessionStickyStore == nil || sessionKey == "" || stickyStoreKey == "" {
+		return
+	}
+
+	// ModelServer has no session sticky or scheduling did not pick a pod to bind.
+	if stickySpec == nil || selectedModelServer == "" {
+		return
+	}
+	selected := sessionsticky.Binding{ModelServer: selectedModelServer}
+	if ctx.PDGroup != nil {
+		if len(ctx.PrefillPods) == 0 || len(ctx.DecodePods) == 0 ||
+			ctx.PrefillPods[0] == nil || ctx.DecodePods[0] == nil {
+			klog.Warningf("session sticky: skip commit for PD modelServer %q: missing selectable prefill/decode pair after schedule (prefill=%d decode=%d)",
+				selectedModelServer, len(ctx.PrefillPods), len(ctx.DecodePods))
+			return
+		}
+		selected.PrefillPod = ctx.PrefillPods[0].GetPodNamespacedName().Name
+		selected.Pod = ctx.DecodePods[0].GetPodNamespacedName().Name
+	} else {
+		var podName string
+		if len(ctx.BestPods) > 0 && ctx.BestPods[0] != nil {
+			podName = ctx.BestPods[0].GetPodNamespacedName().Name
+		}
+		if podName == "" {
+			klog.Warningf("session sticky: skip commit for modelServer %q: no selectable pod after schedule",
+				selectedModelServer)
+			return
+		}
+		selected.Pod = podName
+	}
+	reqCtx := c.Request.Context()
+	if prevOK && !prev.Equal(selected) {
+		r.sessionStickyStore.Delete(reqCtx, stickyStoreKey)
+		klog.InfoS("session sticky: mapped binding no longer selectable, cleared",
+			"key", stickyStoreKey, "prev", prev.String(), "selected", selected.String())
+	}
+
+	ttl := sessionsticky.TTL(stickySpec)
+	if _, err := r.sessionStickyStore.Commit(reqCtx, stickyStoreKey, selected, ttl); err != nil {
+		klog.Errorf("session sticky commit: %v", err)
+	}
 }
 
 func ParseModelRequest(c *gin.Context) (ModelRequest, error) {
@@ -749,7 +1096,7 @@ func (r *Router) getPodsAndServer(modelServerName types.NamespacedName) ([]*data
 		return nil, nil, fmt.Errorf("can't find model server: %v", modelServerName)
 	}
 
-	pods, err := r.store.GetPodsByModelServer(modelServerName)
+	pods, err := r.store.GetSchedulablePodsByModelServer(modelServerName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("can't find target pods of model server: %v, err: %w", modelServerName, err)
 	}
@@ -764,6 +1111,10 @@ func (r *Router) handleHTTPRoute(c *gin.Context, gatewayKey string) (bool, types
 	if !matched {
 		return false, types.NamespacedName{}, nil
 	}
+
+	// Attribute request metrics to the path template of the rule that matched:
+	// this is the HTTPRoute that serves the request.
+	setRequestPathLabel(c, matchResult.matchedPathTemplate)
 
 	// Record Gateway API match into access log (gatewayKey is already "namespace/name").
 	httpRouteKey := fmt.Sprintf("%s/%s", matchResult.route.Namespace, matchResult.route.Name)
@@ -855,6 +1206,12 @@ func (r *Router) proxy(
 	rt http.RoundTripper,
 	onUsage func(u providers.TokenUsage),
 ) error {
+	// Only stop retries when the original client request is cancelled;
+	// connectors may use their own contexts internally.
+	requestCtx := c.Request.Context()
+	if err := requestCtx.Err(); err != nil {
+		return markRequestContextCancellation(err)
+	}
 	// Capture body bytes once so each retry attempt gets a fresh reader.
 	// transport.RoundTrip drains req.Body on every call, so reusing the same
 	// request across loop iterations sends an empty body to subsequent pods.
@@ -868,7 +1225,15 @@ func (r *Router) proxy(
 		bodyBytes = b
 	}
 
+	// Set when an attempt fails with a captured (not yet written) upstream
+	// error, so it can still be forwarded to the client below if every retry
+	// fails.
+	var lastUpstreamErr *connectors.DecodeUpstreamError
+
 	for i := 0; i < len(ctx.BestPods); i++ {
+		if err := requestCtx.Err(); err != nil {
+			return markRequestContextCancellation(err)
+		}
 		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		accesslog.SetUpstreamInfo(c, 0, i+1)
 		pod := ctx.BestPods[i]
@@ -883,7 +1248,7 @@ func (r *Router) proxy(
 		}
 
 		// Request dispatched to the pod.
-		err := proxyRequest(c, req, podObj.Status.PodIP, port, stream, timeout, rt, onUsage)
+		err := proxyRequest(c, req, podObj.Status.PodIP, utils.EndpointPort(podObj, port), stream, timeout, rt, onUsage)
 
 		if ctx.MetricsRecorder != nil {
 			ctx.MetricsRecorder.DecActiveUpstreamRequests()
@@ -893,15 +1258,30 @@ func (r *Router) proxy(
 		r.store.DecrPodOnFlightRequests(podName)
 
 		if err != nil {
+			if requestErr := requestCtx.Err(); requestErr != nil {
+				return markRequestContextCancellation(requestErr)
+			}
 			klog.Errorf(" pod request error: %v", err)
 			if c.Writer.Written() {
 				return err
 			}
+			var upstreamErr *connectors.DecodeUpstreamError
+			if errors.As(err, &upstreamErr) {
+				// Retry all 4xx like 5xx: a 400 can still succeed on another
+				// pod (e.g. mixed max_model_len during a rollout).
+				lastUpstreamErr = upstreamErr
+			}
 			continue
 		}
+
 		// record in prefix cache
 		r.scheduler.RunPostHooks(ctx, i)
 		return nil
+	}
+	if lastUpstreamErr != nil {
+		lastUpstreamErr.WriteTo(c)
+		c.Set("finishReason", "proxy")
+		return lastUpstreamErr
 	}
 	c.AbortWithStatusJSON(http.StatusServiceUnavailable, "request to all pods failed")
 	c.Set("finishReason", "proxy")
@@ -918,6 +1298,7 @@ func (r *Router) proxyModelEndpoint(
 ) error {
 	// Mark start of upstream processing
 	accesslog.MarkUpstreamStart(c)
+	defer accesslog.MarkUpstreamEnd(c)
 
 	// Get metrics recorder from context
 	var metricsRecorder *metrics.RequestMetricsRecorder
@@ -942,11 +1323,14 @@ func (r *Router) proxyModelEndpoint(
 			effRT = rt
 		}
 		// build request
-		decodeRequest := connectors.BuildDecodeRequest(c, req, modelRequest)
+		decodeRequest, err := connectors.BuildDecodeRequest(c, req, modelRequest)
+		if err != nil {
+			return fmt.Errorf("failed to build decode request: %w", err)
+		}
 		stream := isStreaming(modelRequest)
 		modelName := ctx.Model
 		userID := c.GetString(common.UserIdKey)
-		err := r.proxy(c, decodeRequest, ctx, stream, port, timeout, effRT, func(usage providers.TokenUsage) {
+		err = r.proxy(c, decodeRequest, ctx, stream, port, timeout, effRT, func(usage providers.TokenUsage) {
 			if usage.TotalTokens <= 0 {
 				return
 			}
@@ -957,6 +1341,7 @@ func (r *Router) proxyModelEndpoint(
 			// Update access log with output tokens
 			if accessCtx := accesslog.GetAccessLogContext(c); accessCtx != nil {
 				accessCtx.SetTokenCounts(accessCtx.InputTokens, usage.CompletionTokens)
+				r.recordUpstreamUsage(accessCtx, usage)
 			}
 
 			// Record output token metrics
@@ -970,8 +1355,6 @@ func (r *Router) proxyModelEndpoint(
 			_ = r.store.UpdateTokenCount(userID, modelName, float64(usage.PromptTokens), float64(usage.CompletionTokens))
 		})
 
-		// Mark end of upstream processing
-		accesslog.MarkUpstreamEnd(c)
 		return err
 	}
 
@@ -1066,6 +1449,7 @@ func (r *Router) proxyExternalProvider(
 		}
 		if accessCtx := accesslog.GetAccessLogContext(c); accessCtx != nil {
 			accessCtx.SetTokenCounts(accessCtx.InputTokens, usage.CompletionTokens)
+			r.recordUpstreamUsage(accessCtx, usage)
 		}
 		if metricsRecorder != nil {
 			metricsRecorder.RecordOutputTokens(usage.CompletionTokens)
@@ -1146,7 +1530,7 @@ func (r *Router) Auth() gin.HandlerFunc {
 }
 
 func (r *Router) AccessLog() gin.HandlerFunc {
-	return accesslog.AccessLogMiddleware(r.accessLogger)
+	return accesslog.AccessLogMiddleware(r.accessLogger, r.claimFields)
 }
 
 // proxyRequest proxies the request to the model server pods, returns response to downstream.
@@ -1168,8 +1552,42 @@ func proxyRequest(
 	if err != nil {
 		return fmt.Errorf("decode request error: %w", err)
 	}
-	parser := providers.DefaultAdapter().ResponseParser(c, req.URL.Path)
+	path := originalRequestPath(c, req)
+	if isResponsesRequest(c, req) {
+		path = "/v1/responses"
+	}
+	parser := providers.DefaultAdapter().ResponseParser(c, path)
 	return forwardResponseWithUsageParser(c, resp, stream, parser, onUsage)
+}
+
+// originalRequestPath returns the client-facing request path used for wire
+// protocol detection (e.g. selecting the OpenAI Responses vs Chat Completions
+// response parser). It prefers the path recorded by the access-log middleware,
+// which always runs before HTTPRoute matching and so captures the path before
+// any URLRewrite filter can mutate req.URL.Path in place; it falls back to
+// req.URL.Path when no access-log context is set.
+func originalRequestPath(c *gin.Context, req *http.Request) string {
+	if c != nil {
+		if accessCtx := accesslog.GetAccessLogContext(c); accessCtx != nil && accessCtx.Path != "" {
+			return accessCtx.Path
+		}
+	}
+	return req.URL.Path
+}
+
+// isResponsesPath reports whether p targets the OpenAI Responses API endpoint.
+// It mirrors the exact-match convention used by the provider adapters.
+func isResponsesPath(p string) bool {
+	return p == "/v1/responses"
+}
+
+// isResponsesRequest reports whether req targets the OpenAI Responses API. It
+// checks both the original client-facing path and the current (possibly
+// URLRewrite-mutated) request path, so a canonical client using /v1/responses
+// directly and an HTTPRoute that rewrites a custom public path (e.g.
+// /llm/v1/responses) to canonical /v1/responses are both recognized.
+func isResponsesRequest(c *gin.Context, req *http.Request) bool {
+	return isResponsesPath(originalRequestPath(c, req)) || isResponsesPath(req.URL.Path)
 }
 
 func proxyExternalRequest(
@@ -1181,8 +1599,28 @@ func proxyExternalRequest(
 	providerName string,
 	onUsage func(u providers.TokenUsage),
 ) error {
-	resp, err := providers.Do(req, insecureSkipVerify)
+	return proxyExternalRequestWithDo(
+		c, req, parser, insecureSkipVerify, stream,
+		providerName, onUsage, providers.Do,
+	)
+}
+
+func proxyExternalRequestWithDo(
+	c *gin.Context,
+	req *http.Request,
+	parser providers.ResponseUsageParser,
+	insecureSkipVerify bool,
+	stream bool,
+	providerName string,
+	onUsage func(u providers.TokenUsage),
+	do func(*http.Request, bool) (*http.Response, error),
+) error {
+	resp, err := do(req, insecureSkipVerify)
 	if err != nil {
+		if cancellationErr := markClientRequestCancellation(c); cancellationErr != nil {
+			return cancellationErr
+		}
+
 		klog.Errorf("external provider %s transport request failed: %v", providerName, err)
 		statusCode := http.StatusBadGateway
 		if isTimeoutError(err) {
@@ -1200,11 +1638,17 @@ func proxyExternalRequest(
 	}
 
 	if err := forwardResponseWithUsageParser(c, resp, stream, parser, onUsage); err != nil {
+		if cancellationErr := markClientRequestCancellation(c); cancellationErr != nil {
+			return cancellationErr
+		}
 		return newExternalProxyError(http.StatusBadGateway, "response_forwarding", fmt.Sprintf("failed to forward response from external provider %s", providerName))
 	}
 	return nil
 }
 
+// forwardResponseWithUsageParser writes the response status/headers, then forwards
+// the body via the shared parser-driven stream/body helpers in providers, which own
+// the SSE forwarding loop generic over providers.ResponseUsageParser.
 func forwardResponseWithUsageParser(
 	c *gin.Context,
 	resp *http.Response,
@@ -1216,66 +1660,12 @@ func forwardResponseWithUsageParser(
 	c.Status(resp.StatusCode)
 
 	if stream {
-		reader := bufio.NewReader(resp.Body)
-		var streamErr error
-		clientDisconnected := c.Stream(func(w io.Writer) bool {
-			line, err := reader.ReadBytes('\n')
-			if len(line) > 0 {
-				parseResult := parser.ParseStreamLine(string(line))
-				if parseResult.HasUsage {
-					klog.V(4).Infof("Parsed usage: %+v", parseResult.Usage)
-					if onUsage != nil {
-						onUsage(parseResult.Usage)
-					}
-					if parseResult.SuppressLine {
-						return true
-					}
-				}
-				n, writeErr := w.Write(line)
-				if writeErr != nil {
-					klog.Errorf("error writing stream body: %v", writeErr)
-					streamErr = writeErr
-					return false
-				}
-				if n != len(line) {
-					klog.Errorf("error writing stream body: %v", io.ErrShortWrite)
-					streamErr = io.ErrShortWrite
-					return false
-				}
-				parser.RecordStreamLineWritten(string(line))
-			}
-			if err != nil {
-				if err != io.EOF {
-					if !errors.Is(err, context.Canceled) || !parser.StreamCompleted() {
-						klog.Errorf("error reading stream body: %v", err)
-						streamErr = err
-					}
-				}
-				return false
-			}
-			return true
-		})
-		if clientDisconnected && streamErr == nil && !parser.StreamCompleted() {
-			streamErr = context.Canceled
-		}
-		if usage, ok := parser.FinalStreamUsage(); ok && onUsage != nil {
-			onUsage(usage)
-		}
-		return streamErr
-	}
-
-	var buf bytes.Buffer
-	teeReader := io.TeeReader(resp.Body, &buf)
-	if _, err := io.Copy(c.Writer, teeReader); err != nil {
-		klog.Errorf("copy response to downstream failed: %v", err)
+		_, err := providers.ForwardStream(c, resp.Body, parser, onUsage)
 		return err
 	}
 
-	if usage, ok := parser.ParseBody(buf.Bytes()); ok && onUsage != nil {
-		klog.V(4).Infof("Parsed usage: %+v", usage)
-		onUsage(usage)
-	}
-	return nil
+	_, err := providers.ForwardBody(c, resp.Body, parser, onUsage)
+	return err
 }
 
 func isTimeoutError(err error) bool {
@@ -1381,7 +1771,11 @@ func doRequest(
 		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp, fmt.Errorf("http resp error, http code is %d", resp.StatusCode)
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return resp, fmt.Errorf("failed to read decode error response with status %d: %w", resp.StatusCode, readErr)
+		}
+		return resp, &connectors.DecodeUpstreamError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
 	}
 	return resp, nil
 }
@@ -1410,6 +1804,8 @@ func (r *Router) getKVConnector(modelServerName types.NamespacedName) (connector
 		connectorType = modelServer.Spec.KVConnector.Type
 	} else if modelServer.Spec.InferenceEngine == v1alpha1.SGLang {
 		connectorType = connectors.ConnectorTypeSGLang
+	} else if modelServer.Spec.InferenceEngine == v1alpha1.TensorRTLLM {
+		connectorType = connectors.ConnectorTypeTensorRTLLM
 	}
 
 	connector := r.connectorFactory.GetConnector(connectorType)
@@ -1430,6 +1826,12 @@ func (r *Router) proxyToPDDisaggregated(
 	port int32,
 	timeout time.Duration,
 ) error {
+	// Only stop retries when the original client request is cancelled;
+	// connectors may use their own contexts internally.
+	requestCtx := c.Request.Context()
+	if err := requestCtx.Err(); err != nil {
+		return markRequestContextCancellation(err)
+	}
 	// Get metrics recorder from context
 	var metricsRecorder *metrics.RequestMetricsRecorder
 	if recorder, exists := c.Get("metricsRecorder"); exists {
@@ -1444,7 +1846,15 @@ func (r *Router) proxyToPDDisaggregated(
 		maxRetry = len(ctx.PrefillPods)
 	}
 
+	// Set when an attempt fails with a captured (not yet written) decode upstream
+	// error, so it can still be forwarded to the client below if every retry fails.
+	var lastResponsesErr *connectors.DecodeUpstreamError
+
 	for i := 0; i < maxRetry; i++ {
+		if err := requestCtx.Err(); err != nil {
+			return markRequestContextCancellation(err)
+		}
+
 		if ctx.PrefillPods[i] == nil || ctx.DecodePods[i] == nil {
 			continue
 		}
@@ -1453,8 +1863,8 @@ func (r *Router) proxyToPDDisaggregated(
 		accesslog.SetUpstreamInfo(c, 0, i+1)
 
 		// Build addresses for prefill and decode pods
-		prefillAddr := net.JoinHostPort(prefillPod.Status.PodIP, strconv.Itoa(int(port)))
-		decodeAddr := net.JoinHostPort(decodePod.Status.PodIP, strconv.Itoa(int(port)))
+		prefillAddr := net.JoinHostPort(prefillPod.Status.PodIP, strconv.Itoa(int(utils.EndpointPort(prefillPod, port))))
+		decodeAddr := net.JoinHostPort(decodePod.Status.PodIP, strconv.Itoa(int(utils.EndpointPort(decodePod, port))))
 
 		klog.V(4).Infof("Attempting PD disaggregated request: prefill=%s, decode=%s", prefillAddr, decodeAddr)
 
@@ -1476,11 +1886,28 @@ func (r *Router) proxyToPDDisaggregated(
 		}
 
 		if err != nil {
+			if requestErr := requestCtx.Err(); requestErr != nil {
+				return markRequestContextCancellation(requestErr)
+			}
 			klog.Errorf("proxy failed for prefill pod %s, decode pod %s: %v",
 				prefillPod.Name, decodePod.Name, err)
+
 			if c.Writer.Written() {
 				return err
 			}
+
+			var nonRetryable *connectors.NonRetryableError
+			if errors.As(err, &nonRetryable) {
+				return err
+			}
+
+			var responsesErr *connectors.DecodeUpstreamError
+			if errors.As(err, &responsesErr) {
+				// Retry all 4xx like 5xx: a 400 can still succeed on another
+				// pair (e.g. mixed max_model_len during a rollout).
+				lastResponsesErr = responsesErr
+			}
+
 			continue
 		}
 
@@ -1504,6 +1931,13 @@ func (r *Router) proxyToPDDisaggregated(
 	}
 
 	if !c.Writer.Written() {
+		// Every retry failed. Forward the last 5xx/connection response's actual
+		// status/headers/body instead of a generic 500. 4xx is forwarded earlier,
+		// so lastResponsesErr only holds 5xx here.
+		if lastResponsesErr != nil {
+			lastResponsesErr.WriteTo(c)
+			return lastResponsesErr
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, "all prefill/decode attempts failed")
 	}
 	return fmt.Errorf("all prefill/decode attempts failed")
@@ -1597,23 +2031,7 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		return fmt.Errorf("failed to enqueue request: %v", err)
 	}
 
-	select {
-	case <-queueReq.NotifyChan:
-		if queueReq.Release != nil {
-			defer queueReq.Release()
-		}
-		klog.V(4).Infof("%s request dequeued: reqID=%s user=%s model=%s sessionBoost=%v waitTime=%v",
-			logPrefix, requestID, userId, modelName, queueReq.SessionBoost, time.Since(queueReq.RequestTime))
-		lbErr := r.doLoadbalance(c, modelRequest)
-
-		// After a successful proxy, mark the session request as completed so follow-up
-		// requests from the same session get priority boost for prefix cache. Skip on
-		// failure: a failed request did not warm any backend prefix cache.
-		if lbErr == nil && sessionID != "" {
-			r.store.MarkSessionRequestCompleted(modelName, sessionID)
-		}
-		return nil
-	case <-reqCtx.Done():
+	handleQueueCancellation := func() error {
 		// Abandon() atomically coordinates with the dequeue loop: if admission raced
 		// in first it releases the inflight permit we own; otherwise it marks the
 		// request abandoned so the loop skips admission and no permit can leak.
@@ -1634,15 +2052,46 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 			c.AbortWithStatusJSON(http.StatusGatewayTimeout, "Request processing timed out in queue")
 			return fmt.Errorf("request processing timed out in queue")
 		}
+
+		if errors.Is(context.Cause(c.Request.Context()), ErrForcedDrain) {
+			requestErr := fmt.Errorf("request cancelled while waiting in queue: %w", reqCtx.Err())
+			classifyRequestContextCancellation(c, requestErr)
+			return markRequestContextCancellation(requestErr)
+		}
+
 		if queueClosed.Load() {
 			klog.V(2).Infof("%s request rejected because the queue closed: reqID=%s sessionID=%s user=%s model=%s",
 				logPrefix, requestID, sessionID, userId, modelName)
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, "Request queue closed while waiting")
 			return fmt.Errorf("request queue closed while waiting")
 		}
-		klog.V(4).Infof("%s request cancelled (client disconnected): reqID=%s sessionID=%s user=%s model=%s",
-			logPrefix, requestID, sessionID, userId, modelName)
-		c.AbortWithStatusJSON(http.StatusServiceUnavailable, "Client disconnected while waiting in queue")
-		return fmt.Errorf("client disconnected while waiting in queue")
+
+		requestErr := fmt.Errorf("request cancelled while waiting in queue: %w", reqCtx.Err())
+		classifyRequestContextCancellation(c, requestErr)
+		return markRequestContextCancellation(requestErr)
+	}
+
+	select {
+	case <-queueReq.NotifyChan:
+		if queueReq.Release != nil {
+			defer queueReq.Release()
+		}
+
+		if reqCtx.Err() != nil {
+			return handleQueueCancellation()
+		}
+		klog.V(4).Infof("%s request dequeued: reqID=%s user=%s model=%s sessionBoost=%v waitTime=%v",
+			logPrefix, requestID, userId, modelName, queueReq.SessionBoost, time.Since(queueReq.RequestTime))
+		lbErr := r.doLoadbalance(c, modelRequest)
+
+		// After a successful proxy, mark the session request as completed so follow-up
+		// requests from the same session get priority boost for prefix cache. Skip on
+		// failure: a failed request did not warm any backend prefix cache.
+		if lbErr == nil && sessionID != "" {
+			r.store.MarkSessionRequestCompleted(modelName, sessionID)
+		}
+		return nil
+	case <-reqCtx.Done():
+		return handleQueueCancellation()
 	}
 }
