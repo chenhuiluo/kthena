@@ -160,6 +160,7 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 		return
 	}
 
+	// 第 1 步: 按 target 类型枚举现存 policy 的缓存 key。
 	scalerSet := sets.New[string]()
 	optimizerSet := sets.New[string]()
 	disaggregatedScalerSet := sets.New[string]()
@@ -176,6 +177,7 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 		}
 	}
 
+	// 第 2 步: 清理缓存中已不存在(被删除或改了 target)的伸缩器, 防止内存泄漏。
 	for key := range ac.scalerMap {
 		if !scalerSet.Has(key) {
 			delete(ac.scalerMap, key)
@@ -194,6 +196,7 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 		}
 	}
 
+	// 第 3 步: 逐 policy 分派; 单个 policy 失败只记录日志, 不阻塞其它 policy。
 	for _, policy := range policies {
 		err := ac.schedule(ctx, policy)
 		if err != nil {
@@ -282,6 +285,7 @@ func (ac *AutoscaleController) schedule(ctx context.Context, autoscalePolicy *wo
 // 再逐组写回 ModelServing.spec.replicas。
 func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	key := formatAutoscalerMapKey(autoscalePolicy.Namespace, autoscalePolicy.Name, nil)
+	// 1) 取(或按需重建)缓存的优化器。
 	optimizer, ok := ac.optimizerMap[key]
 	if !ok || optimizer.NeedUpdate(autoscalePolicy) {
 		optimizer = autoscaler.NewOptimizer(autoscalePolicy)
@@ -289,6 +293,7 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 		klog.Infof("asp: %s changed, create new optimizer", autoscalePolicy.Name)
 	}
 	// Fetch current replicas
+	// 2) 汇总每个参数组的当前副本数, 作为优化器的聚合输入。
 	replicasMap := make(map[string]int32, len(optimizer.Meta.Config.Params))
 	for _, param := range optimizer.Meta.Config.Params {
 		currentInstancesCount, err := ac.getTargetReplicas(&param.Target, autoscalePolicy.Namespace)
@@ -301,12 +306,14 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 	}
 
 	// Get recommended replicas
+	// 3) 优化器求出各参数组的目标副本数(先算总需求, 再按成本贪心分配)。
 	recommendedInstances, err := optimizer.Optimize(ctx, ac.podsLister, autoscalePolicy, replicasMap)
 	if err != nil {
 		klog.Errorf("failed to do optimize, err: %v", err)
 		return err
 	}
 	// Do update replicas
+	// 4) 逐参数组写回 ModelServing.spec.replicas。
 	for _, param := range optimizer.Meta.Config.Params {
 		targetKey := autoscaler.HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
 		instancesCount, exists := recommendedInstances[targetKey]
@@ -328,6 +335,7 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	target := autoscalePolicy.Spec.HomogeneousTarget.Target
 	key := formatAutoscalerMapKey(autoscalePolicy.Namespace, autoscalePolicy.Name, &target.TargetRef)
+	// 1) 取(或按需重建)缓存的伸缩器; policy 变更时历史随重建清空。
 	scaler, ok := ac.scalerMap[key]
 	if !ok || scaler.NeedUpdate(autoscalePolicy) {
 		scaler = autoscaler.NewAutoscaler(autoscalePolicy)
@@ -335,22 +343,25 @@ func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *wor
 		klog.Infof("asp: %s changed, create new scaler", autoscalePolicy.Name)
 	}
 	// Fetch current replicas
+	// 2) 读取当前副本数(作为两阶段计算的输入)。
 	currentInstancesCount, err := ac.getTargetReplicas(&target, autoscalePolicy.Namespace)
 	if err != nil {
 		klog.Errorf("failed to get current replicas, err: %v", err)
 		return err
 	}
-	// Get recommended replicas
+	// 3) 两阶段计算推荐副本数。
 	klog.InfoS("do homogeneous scaling for target", "targetRef", target.TargetRef, "currentInstancesCount", currentInstancesCount)
 	recommendedInstances, err := scaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentInstancesCount)
 	if err != nil {
 		klog.Errorf("failed to do homogeneous scaling for target %s, err: %v", target.TargetRef.Name, err)
 		return err
 	}
+	// 4) -1 表示本轮跳过(指标缺失/容忍带内), 不写回。
 	if recommendedInstances < 0 {
 		return nil
 	}
 	// Do update replicas
+	// 5) 写回 ModelServing.spec.replicas。
 	if err := ac.updateTargetReplicas(ctx, &target, autoscalePolicy.Namespace, recommendedInstances); err != nil {
 		klog.Errorf("failed to update target replicas %s, err: %v", target.TargetRef.Name, err)
 		return err
@@ -378,6 +389,7 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 		klog.Infof("asp: %s changed, create new disaggregated scaler", autoscalePolicy.Name)
 	}
 
+	// 1) 解析目标 ModelServing; 失败时把 TargetFound=False 写回 status 后返回错误。
 	modelServing, err := ac.getDisaggregatedTargetModelServing(target, autoscalePolicy.Namespace)
 	if err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, nil, err, false); err != nil {
@@ -385,6 +397,7 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 		}
 		return err
 	}
+	// 2) 读取 policy 声明的每个 role 的当前副本数; role 缺失即报错。
 	currentReplicas, err := getCurrentRoleReplicas(modelServing, target.Roles)
 	if err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, nil, err, false); err != nil {
@@ -393,6 +406,7 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 		return err
 	}
 
+	// 3) 逐 role 计算最终副本数(含跨 role 比例约束); 返回 nil 表示本轮跳过。
 	result, err := disaggregatedScaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentReplicas)
 	if err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, nil, err, true); err != nil {
@@ -404,12 +418,14 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 	if result == nil {
 		return nil
 	}
+	// 4) 用同一个 JSON Patch 请求原子写回所有发生变化的 role。
 	if err := ac.updateTargetRoleReplicas(ctx, target, autoscalePolicy.Namespace, finalReplicasByRole(result.Roles)); err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, result, err, true); err != nil {
 			klog.Warningf("failed to update disaggregated autoscaling policy status %s/%s: %v", autoscalePolicy.Namespace, autoscalePolicy.Name, err)
 		}
 		return err
 	}
+	// 5) 写回成功后刷新逐 role 状态与 Ready/TargetFound 条件。
 	if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, result, nil, true); err != nil {
 		klog.Warningf("failed to update disaggregated autoscaling policy status %s/%s: %v", autoscalePolicy.Namespace, autoscalePolicy.Name, err)
 	}
@@ -512,6 +528,7 @@ func (ac *AutoscaleController) updateTargetRoleReplicas(ctx context.Context, tar
 		return err
 	}
 	patches := make([]jsonPatchOperation, 0, len(desiredReplicas))
+	// 只对真正变化的 role 生成补丁; 每个补丁成对出现(test 校验 + add 写入)。
 	for roleName, desired := range desiredReplicas {
 		roleIndex, current := getRoleReplica(modelServing, roleName)
 		if roleIndex < 0 {
@@ -535,6 +552,7 @@ func (ac *AutoscaleController) updateTargetRoleReplicas(ctx context.Context, tar
 		)
 	}
 	if len(patches) == 0 {
+		// 所有 role 都已达到目标值, 无需写请求。
 		return nil
 	}
 	patchBytes, err := json.Marshal(patches)

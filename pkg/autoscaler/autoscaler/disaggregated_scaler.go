@@ -177,6 +177,8 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 	}
 	sort.Strings(roleNames)
 
+	// 第 1 步: 逐 role 独立计算 —— 固定角色直接取 min, 其余采集该 role 的指标并
+	// 跑一遍同构两阶段管道(推荐 → 修正)。
 	for _, roleName := range roleNames {
 		roleParam := autoscaler.Meta.Config.Roles[roleName]
 		current := currentReplicas[roleName]
@@ -224,11 +226,14 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 			klog.InfoS("skip disaggregated scaling because role metrics are unavailable", "role", roleName)
 			return nil, nil
 		}
+		// 记录指标推荐值(比例调整前)与修正值(比例调整前), 供状态展示。
 		desiredReplicas[roleName] = scaleResult.RecommendedReplicas
 		correctedReplicas[roleName] = scaleResult.CorrectedReplicas
 		scaleResults[roleName] = scaleResult
 	}
 
+	// 第 2 步: 跨 role 比例约束 —— 在所有 role 修正结果之上做最后修复,
+	// 返回值作为最终写回的副本数。
 	// Ratio enforcement is intentionally applied after per-role behavior
 	// correction, because it is the final cross-role guardrail before patching.
 	// 中文: 比例约束是写回前的最后一道跨 role 护栏, 因此必须放在逐 role 修正之后。
@@ -241,6 +246,8 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 		recordScaleOneTargetResult(autoscaler.Statuses[roleName], scaleResult)
 	}
 
+	// 第 3 步: 组装面向 controller 的状态 —— 同时展示比例调整前的 Desired 与
+	// 最终写回的 Final, 以及该 role 当前处于 Stable 还是 Panic。
 	// Build the status payload after ratio enforcement so the controller can show
 	// both the metric-derived desired value and the final value that was patched.
 	roles := make([]RoleScaleResult, 0, len(roleNames))
@@ -259,6 +266,7 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 	}
 
 	var ratioStatus *workload.RoleRatioStatus
+	// 配置了比例约束时, 把观测到的比值一并写回 status, 便于排障。
 	if constraint := autoscaler.Meta.Config.RatioConstraint; constraint != nil {
 		ratioStatus = &workload.RoleRatioStatus{
 			NumeratorRole:   constraint.NumeratorRole,

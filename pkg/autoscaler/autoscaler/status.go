@@ -55,6 +55,7 @@ type Status struct {
 //
 // 周期为 0 意味着窗口不启用，GetBest() 返回 (0, false)，即无约束。
 func NewStatus(behavior *v1alpha1.AutoscalingPolicyBehavior) *Status {
+	// 从 behavior 读取各窗口周期; 未配置的 Duration 保持 0, 表示该窗口不启用。
 	panicModeHoldMilliseconds := int64(0)
 	if behavior.ScaleUp.PanicPolicy.PanicModeHold != nil {
 		panicModeHoldMilliseconds = behavior.ScaleUp.PanicPolicy.PanicModeHold.Milliseconds()
@@ -101,11 +102,13 @@ func (s *Status) RecordInitialRecommendation(currentInstances int32) {
 	s.AppendRecommendation(currentInstances)
 }
 
+// AppendRecommendation 把推荐值同时写入最大/最小推荐窗口, 供下一轮防抖使用。
 func (s *Status) AppendRecommendation(recommendedInstances int32) {
 	s.History.MaxRecommendation.Append(recommendedInstances)
 	s.History.MinRecommendation.Append(recommendedInstances)
 }
 
+// AppendCorrected 把修正值写入缩容/稳定扩容/恐慌扩容三个速率限制窗口。
 func (s *Status) AppendCorrected(correctedInstances int32) {
 	s.History.MaxCorrected.Append(correctedInstances)
 	s.History.MinCorrectedForStable.Append(correctedInstances)

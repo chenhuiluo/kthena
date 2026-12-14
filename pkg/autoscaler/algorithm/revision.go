@@ -61,11 +61,13 @@ type History struct {
 // 始终 clamp 到 [MinInstances, MaxInstances] 范围内。
 func (alg CorrectedInstancesAlgorithm) GetCorrectedInstances() int32 {
 	var corrected int32
+	// 恐慌模式走"只扩不缩"路径, 否则按推荐值与当前值的关系走稳定扩/缩容。
 	if alg.IsPanic {
 		corrected = alg.getCorrectedInstancesForPanic()
 	} else {
 		corrected = alg.getCorrectedInstancesForStable()
 	}
+	// 无论哪条路径, 最终都夹紧到生效边界 [min, max]。
 	return min(max(corrected, alg.MinInstances), alg.MaxInstances)
 }
 
@@ -78,9 +80,11 @@ func (alg CorrectedInstancesAlgorithm) GetCorrectedInstances() int32 {
 func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForPanic() int32 {
 	corrected := alg.RecommendedInstances
 	if pastSample, ok := alg.History.MinCorrectedForPanic.GetBest(alg.CurrentInstances); ok && pastSample > 0 {
+		// 相对约束 = 上一拍样本 × (1 + PanicPercent/100); 默认 1000% 即最多 11 倍。
 		relativeConstraint := pastSample + int32(float64(pastSample)*float64(*alg.Behavior.ScaleUp.PanicPolicy.Percent)/100.0)
 		corrected = min(corrected, relativeConstraint)
 	}
+	// 恐慌路径永不缩容: 至少保持当前副本数。
 	corrected = max(corrected, alg.CurrentInstances)
 	return corrected
 }
@@ -89,10 +93,13 @@ func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForPanic() int32 {
 func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStable() int32 {
 	var corrected int32
 	switch {
+	// 推荐值 < 当前值: 缩容路径(防抖 + 缩容速率限制)。
 	case alg.RecommendedInstances < alg.CurrentInstances:
 		corrected = alg.getCorrectedInstancesForStableScaleDown()
+	// 推荐值 > 当前值: 扩容路径(防抖 + 扩容速率限制)。
 	case alg.RecommendedInstances > alg.CurrentInstances:
 		corrected = alg.getCorrectedInstancesForStableScaleUp()
+	// 相等: 无需调整。
 	default:
 		corrected = alg.RecommendedInstances
 	}
@@ -112,23 +119,29 @@ func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStable() int32 {
 //  4. corrected = min(corrected, CurrentInstances) — 缩容路径不允许扩容
 func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStableScaleDown() int32 {
 	corrected := alg.RecommendedInstances
+	// 防抖: 近期推荐值曾达到 X, 不允许缩到 X 以下。
 	if betterRecommendation, ok := alg.History.MaxRecommendation.GetBest(); ok {
 		corrected = max(corrected, betterRecommendation)
 	}
 	if pastSample, ok := alg.History.MaxCorrected.GetBest(alg.CurrentInstances); ok {
+		// 速率限制: 基于上一拍样本计算绝对/相对约束, 再按 SelectPolicy 合并。
 		absoluteConstraint := pastSample - *alg.Behavior.ScaleDown.Instances
 		relativeConstraint := pastSample - pastSample*(*alg.Behavior.ScaleDown.Percent)/100
 		var constraint int32
 		switch alg.Behavior.ScaleDown.SelectPolicy {
 		case v1alpha1.SelectPolicyOr:
+			// Or: 任一条件满足即可缩容 -> 取更宽松(更小)的约束。
 			constraint = min(absoluteConstraint, relativeConstraint)
 		case v1alpha1.SelectPolicyAnd:
+			// And: 两个条件都满足才缩容 -> 取更严格(更大)的约束。
 			constraint = max(absoluteConstraint, relativeConstraint)
 		default:
+			// 策略无效: 不做速率限制。
 			constraint = math.MinInt32
 		}
 		corrected = max(corrected, constraint)
 	}
+	// 缩容路径不允许扩容。
 	corrected = min(corrected, alg.CurrentInstances)
 	return corrected
 }
@@ -146,23 +159,29 @@ func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStableScaleDown()
 //  4. corrected = max(corrected, CurrentInstances) — 扩容路径不允许缩容
 func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStableScaleUp() int32 {
 	corrected := alg.RecommendedInstances
+	// 防抖: 近期推荐值最低到 Y, 不允许扩到 Y 以上。
 	if betterRecommendation, ok := alg.History.MinRecommendation.GetBest(); ok {
 		corrected = min(corrected, betterRecommendation)
 	}
 	if pastSample, ok := alg.History.MinCorrectedForStable.GetBest(alg.CurrentInstances); ok {
+		// 速率限制: 基于上一拍样本计算绝对/相对约束, 再按 SelectPolicy 合并。
 		absoluteConstraint := pastSample + *alg.Behavior.ScaleUp.StablePolicy.Instances
 		relativeConstraint := pastSample + pastSample*(*alg.Behavior.ScaleUp.StablePolicy.Percent)/100
 		var constraint int32
 		switch alg.Behavior.ScaleUp.StablePolicy.SelectPolicy {
 		case v1alpha1.SelectPolicyOr:
+			// Or: 任一条件满足即可扩容 -> 取更宽松(更大)的约束。
 			constraint = max(absoluteConstraint, relativeConstraint)
 		case v1alpha1.SelectPolicyAnd:
+			// And: 两个条件都满足才扩容 -> 取更严格(更小)的约束。
 			constraint = min(absoluteConstraint, relativeConstraint)
 		default:
+			// 策略无效: 不做速率限制。
 			constraint = math.MaxInt32
 		}
 		corrected = min(corrected, constraint)
 	}
+	// 扩容路径不允许缩容。
 	corrected = max(corrected, alg.CurrentInstances)
 	return corrected
 }

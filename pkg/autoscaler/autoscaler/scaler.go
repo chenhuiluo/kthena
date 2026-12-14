@@ -95,11 +95,14 @@ func (autoscaler *Autoscaler) UpdateAutoscalePolicy(autoscalePolicy *workload.Au
 // 返回值 -1 表示本轮跳过(指标缺失或处于容忍带内), 调用方不应写回副本数;
 // 其余情况返回修正后的副本数, 并把本轮推荐/修正值写入历史窗口。
 func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCount int32) (int32, error) {
+	// 第 1 步: 采集指标。返回按指标名索引的未就绪 Pod 数、就绪 Pod 指标、
+	// Prometheus 外部指标; 任一采集配置错误直接失败(不基于残缺指标做决策)。
 	unreadyInstancesCountByMetric, readyInstancesMetrics, externalMetrics, err := autoscaler.Collector.UpdateMetrics(ctx, podLister, autoscaler.Meta.Config.Target.MetricSources)
 	if err != nil {
 		klog.Errorf("update metrics error: %v", err)
 		return -1, err
 	}
+	// 第 2 步: 两阶段计算 —— 推荐(目标追踪) → 修正(防抖/速率/恐慌)。
 	result := scaleOneTarget(scaleOneTargetInput{
 		Status:                        autoscaler.Status,
 		Behavior:                      &autoscalePolicy.Spec.Behavior,
@@ -112,10 +115,12 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
 	})
+	// 第 3 步: 指标缺失或落在容忍带内, 本轮不改变副本数。
 	if result.Skip {
 		klog.InfoS("skip recommended instances")
 		return -1, nil
 	}
+	// 第 4 步: 统一落库本轮结果(恐慌续期 + 推荐/修正历史)。
 	recordScaleOneTargetResult(autoscaler.Status, result)
 
 	klog.InfoS("autoscale controller", "currentInstancesCount", currentInstancesCount, "recommendedInstances", result.RecommendedReplicas, "correctedInstances", result.CorrectedReplicas)
@@ -152,7 +157,9 @@ type scaleOneTargetResult struct {
 // 时用当前副本数播种两个防抖窗口(否则第一轮扩缩容会因窗口为空而被跳过); 推荐/修正
 // 值的追加由调用方在本轮全部计算完成后通过 recordScaleOneTargetResult 统一完成。
 func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
+	// 首次 reconcile 用当前副本数播种防抖窗口, 否则第一轮扩缩容会因窗口为空而跳过。
 	input.Status.RecordInitialRecommendation(input.CurrentReplicas)
+	// 推荐阶段输入: 生效边界、容忍带(百分比转 0~1 的小数)、各指标与 Pod 负载。
 	instancesAlgorithm := algorithm.RecommendedInstancesAlgorithm{
 		MinInstances:                  input.MinReplicas,
 		MaxInstances:                  input.MaxReplicas,
@@ -164,6 +171,7 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 		ExternalMetrics:               input.ExternalMetrics,
 	}
 	recommendedReplicas, skip := instancesAlgorithm.GetRecommendedInstances()
+	// 无可用指标(或当前值已在边界外被拉回): 本轮跳过, 不写历史。
 	if skip {
 		return scaleOneTargetResult{Skip: true}
 	}
@@ -174,8 +182,10 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 	refreshPanicMode := false
 	if input.Behavior.ScaleUp.PanicPolicy.PanicThresholdPercent != nil && recommendedReplicas*100 >= input.CurrentReplicas*(*input.Behavior.ScaleUp.PanicPolicy.PanicThresholdPercent) {
 		refreshPanicMode = true
+		// 仅在配置了持有期(>0)时才真正进入恐慌, 未配置则视为禁用。
 		isPanic = input.Status.PanicModeHoldMilliseconds > 0
 	}
+	// 修正阶段输入: 用本轮恐慌判定 + 历史窗口对推荐值做防抖与速率限制。
 	correctedAlgorithm := algorithm.CorrectedInstancesAlgorithm{
 		IsPanic:              isPanic,
 		History:              input.Status.History,
@@ -187,6 +197,7 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 	}
 	correctedReplicas := correctedAlgorithm.GetCorrectedInstances()
 
+	// 只返回结果, 不在此写历史; 由 recordScaleOneTargetResult 统一追加。
 	return scaleOneTargetResult{
 		RecommendedReplicas: recommendedReplicas,
 		CorrectedReplicas:   correctedReplicas,
@@ -198,6 +209,7 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 // 同构路径在 Scale 末尾调用一次; PD 路径在所有 role 计算完(比例约束之后)逐 role 调用,
 // 保证本轮计算读到的都是上一轮的历史。
 func recordScaleOneTargetResult(status *Status, result scaleOneTargetResult) {
+	// 先续期恐慌持有期, 再追加推荐/修正历史(供下一轮防抖与速率限制使用)。
 	if result.RefreshPanicMode {
 		status.RefreshPanicMode()
 	}

@@ -69,6 +69,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 
 	numeratorRole := constraint.NumeratorRole
 	denominatorRole := constraint.DenominatorRole
+	// 比例约束引用的两个 role 必须都存在, 否则无法计算。
 	numerator, ok := finalReplicas[numeratorRole]
 	if !ok {
 		return finalReplicas, false, "", fmt.Errorf("ratio numerator role %s not found", numeratorRole)
@@ -77,6 +78,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 	if !ok {
 		return finalReplicas, false, "", fmt.Errorf("ratio denominator role %s not found", denominatorRole)
 	}
+	// 修复过程中用到的边界同样必须存在。
 	numeratorBounds, ok := bounds[numeratorRole]
 	if !ok {
 		return finalReplicas, false, "", fmt.Errorf("bounds for ratio numerator role %s not found", numeratorRole)
@@ -101,6 +103,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 	}
 
 	adjusted := false
+	// 单侧归零: 先播种为 1(夹紧到该侧边界), 再进入下面的比例修复。
 	if numerator == 0 {
 		numerator = min(max(int32(1), numeratorBounds.Min), numeratorBounds.Max)
 		adjusted = true
@@ -109,6 +112,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 		denominator = min(max(int32(1), denominatorBounds.Min), denominatorBounds.Max)
 		adjusted = true
 	}
+	// 当前比值 = 分子 / 分母; 低于下界与高于上界分别修复。
 	ratio := float64(numerator) / float64(denominator)
 	switch {
 	case ratio < minRatio:
@@ -147,6 +151,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 		adjusted = true
 	}
 
+	// 写回前再次夹紧到各自边界, 防止修复过程越界; 分母非 0 时顺便记录最终比值。
 	finalReplicas[numeratorRole] = min(max(numerator, numeratorBounds.Min), numeratorBounds.Max)
 	finalReplicas[denominatorRole] = min(max(denominator, denominatorBounds.Min), denominatorBounds.Max)
 	currentRatio := ""

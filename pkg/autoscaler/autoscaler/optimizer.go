@@ -228,10 +228,12 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	// external metric so that the correct aggregation can be applied afterwards.
 	externalSamples := make(map[string][]backendExternalSample)
 	instancesCountSum := int32(0)
+	// 步骤 1: 逐个后端采集指标, 同时累加"所有后端当前副本数之和"作为聚合当前值。
 	// Update all model serving instances' metrics
 	for _, param := range optimizer.Meta.Config.Params {
 		targetKey := HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
 		collector, exists := optimizer.Collectors[targetKey]
+		// 后端未配置采集器: 跳过该后端(不影响其它后端)。
 		if !exists {
 			klog.Warningf("collector for target %s not exists", targetKey)
 			continue
@@ -240,16 +242,19 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		backendReplicas := currentInstancesCounts[targetKey]
 		instancesCountSum += backendReplicas
 		currentUnreadyInstancesCountByMetric, currentReadyInstancesMetrics, currentExternalMetrics, err := collector.UpdateMetrics(ctx, podLister, param.Target.MetricSources)
+		// 单个后端采集失败: 只跳过该后端, 用其余后端的指标继续决策。
 		if err != nil {
 			klog.Warningf("update metrics error: %v", err)
 			continue
 		}
+		// 未就绪数直接累加; 就绪指标按指标名合并各后端的 Pod 样本。
 		for metricName, count := range currentUnreadyInstancesCountByMetric {
 			unreadyInstancesCountByMetric[metricName] += count
 		}
 		for metricName, metrics := range currentReadyInstancesMetrics {
 			readyInstancesMetrics[metricName] = append(readyInstancesMetrics[metricName], metrics...)
 		}
+		// 外部指标先留存 (值, 副本数), 等所有后端收集完再做语义化聚合。
 		for metricName, metricValue := range currentExternalMetrics {
 			externalSamples[metricName] = append(externalSamples[metricName], backendExternalSample{
 				value:    metricValue,
@@ -265,6 +270,7 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	for name, samples := range externalSamples {
 		externalMetrics[name] = aggregateExternalSamples(name, samples)
 	}
+	// 步骤 2: 在聚合总量上做推荐 —— 推荐值代表"所有后端加起来需要多少副本"。
 	optimizer.Status.RecordInitialRecommendation(instancesCountSum)
 	// Get recommended replicas of all model serving instances
 	instancesAlgorithm := algorithm.RecommendedInstancesAlgorithm{
@@ -278,13 +284,16 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		ExternalMetrics:               externalMetrics,
 	}
 	recommendedInstances, skip := instancesAlgorithm.GetRecommendedInstances()
+	// 指标缺失/容忍带内: 本轮跳过, 不写回也不写历史。
 	if skip {
 		klog.Warning("skip recommended instances")
 		return nil, nil
 	}
+	// 步骤 3: 恐慌判定 —— 与同构路径一致, 但 current 是聚合总量。
 	if recommendedInstances*100 >= instancesCountSum*(*autoscalePolicy.Spec.Behavior.ScaleUp.PanicPolicy.PanicThresholdPercent) {
 		optimizer.Status.RefreshPanicMode()
 	}
+	// 步骤 4: 修正 —— 用 5 个滑动窗口对聚合推荐值做防抖与速率限制。
 	CorrectedInstancesAlgorithm := algorithm.CorrectedInstancesAlgorithm{
 		IsPanic:              optimizer.Status.IsPanicMode(),
 		History:              optimizer.Status.History,
@@ -299,6 +308,7 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	optimizer.Status.AppendRecommendation(recommendedInstances)
 	optimizer.Status.AppendCorrected(correctedInstances)
 
+	// 步骤 5: 把聚合修正值按成本升序(ScalingOrder)贪心分配到各后端。
 	replicasMap := optimizer.Meta.RestoreReplicasOfEachBackend(correctedInstances)
 	return replicasMap, nil
 }
