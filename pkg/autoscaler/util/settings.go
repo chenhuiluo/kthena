@@ -16,10 +16,11 @@ limitations under the License.
 
 package util
 
+// autoscaler 的全局时间参数(秒)。
 const (
-	AutoscalingSyncPeriodSeconds    = 15
-	SloQuantileSlidingWindowSeconds = 60
-	SloQuantileDataKeepSeconds      = 300
-	SloQuantilePercentile           = 95
-	AutoscaleCtxTimeoutSeconds      = 3
+	AutoscalingSyncPeriodSeconds    = 15  // reconcile 轮询周期
+	SloQuantileSlidingWindowSeconds = 60  // 直方图快照新鲜期: 增量 P95 的统计窗口
+	SloQuantileDataKeepSeconds      = 300 // 直方图快照最长保留期
+	SloQuantilePercentile           = 95  // SLO 分位数
+	AutoscaleCtxTimeoutSeconds      = 3   // 单次 reconcile/请求超时
 )

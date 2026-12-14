@@ -78,6 +78,8 @@ type MetricCollector struct {
 	promClientsMu  sync.Mutex
 }
 
+// NewMetricCollector 构建采集器: 解析 targetRef 的命名空间(缺省用 policy 命名空间),
+// 初始化直方图快照窗口(60s 新鲜/300s 过期)与 Prometheus 客户端缓存。
 func NewMetricCollector(target *v1alpha1.Target, policy *v1alpha1.AutoscalingPolicy, metricTargets map[string]float64) *MetricCollector {
 	namespace := target.TargetRef.Namespace
 	if namespace == "" {
@@ -95,11 +97,13 @@ func NewMetricCollector(target *v1alpha1.Target, policy *v1alpha1.AutoscalingPol
 	}
 }
 
+// HistogramInfo 保存单个 Pod 的直方图快照及启动时间(用于检测重启后丢弃旧快照)。
 type HistogramInfo struct {
 	PodStartTime *metav1.Time
 	HistogramMap map[string]*histogram.Snapshot
 }
 
+// Scope 是采集范围: 命名空间 + 所属 policy UID(用于隔离不同 policy 的缓存)。
 type Scope struct {
 	Namespace     string
 	OwnedPolicyId types.UID
@@ -112,6 +116,7 @@ type Generations struct {
 	AutoscalePolicyGeneration int64
 }
 
+// GetMetricTargets 把 policy 的 metrics 列表转成"指标名 -> 目标值"的 map。
 func GetMetricTargets(autoscalePolicy *v1alpha1.AutoscalingPolicy) algorithm.Metrics {
 	metricTargets := algorithm.Metrics{}
 	if autoscalePolicy == nil {
@@ -156,6 +161,7 @@ func (collector *MetricCollector) UpdateMetrics(
 	// scrape each ready pod endpoint once per reconcile and extract every
 	// required metric from the same payload. Prometheus-sourced metrics stay
 	// per-metric.
+	// 中文: 相同抓取配置(uri/port/selector)的指标合并成一组, 每个 Pod 端点每轮只抓一次。
 	podGroups, externalMetrics := collector.planMetricSources(ctx, targetMetricSources)
 
 	for _, g := range podGroups {
@@ -185,6 +191,8 @@ func (collector *MetricCollector) UpdateMetrics(
 // planMetricSources groups pod-sourced metrics by identical scrape configuration
 // (so each pod endpoint is scraped once) and resolves prometheus-sourced metrics
 // immediately.
+//
+// 中文: 按指标源把指标分成两类——Pod 直采(分组)与 Prometheus(立即查询)。
 func (collector *MetricCollector) planMetricSources(
 	ctx context.Context,
 	targetMetricSources map[string]v1alpha1.MetricSource,
@@ -212,6 +220,7 @@ func (collector *MetricCollector) planMetricSources(
 
 // addPodMetricToGroups registers a pod-sourced metric under the scrape group that
 // shares its pod endpoint configuration.
+// 中文: 按抓取配置 key 归组; 未指定 name 时以 policy 指标名作为抓取名。
 func addPodMetricToGroups(podGroups map[string]*podMetricGroup, metricName string, podSource *v1alpha1.PodMetricSource) {
 	if podSource == nil {
 		podSource = &v1alpha1.PodMetricSource{}
@@ -231,6 +240,7 @@ func addPodMetricToGroups(podGroups map[string]*podMetricGroup, metricName strin
 
 // resolvePrometheusMetric queries a prometheus-sourced metric and records its
 // value in externalMetrics.
+// 中文: 查询失败只告警并跳过, 不阻塞其它指标。
 func (collector *MetricCollector) resolvePrometheusMetric(
 	ctx context.Context,
 	metricName string,
@@ -250,6 +260,7 @@ func (collector *MetricCollector) resolvePrometheusMetric(
 }
 
 // podMetricSpec ties a policy metric key to the metric name exposed by the pod.
+// 中文: policy 指标名 <-> Pod 暴露指标名的映射, 两者可不同。
 type podMetricSpec struct {
 	policyKey  string
 	scrapeName string
@@ -257,17 +268,19 @@ type podMetricSpec struct {
 
 // podMetricGroup is the set of metrics sharing one pod scrape configuration.
 type podMetricGroup struct {
-	podSource *v1alpha1.PodMetricSource
-	specs     []podMetricSpec
+	podSource *v1alpha1.PodMetricSource // 该组的抓取配置
+	specs     []podMetricSpec           // 该组要提取的指标
 }
 
 // podMetricGroupKey returns a stable key identifying a pod scrape configuration.
+// 中文: 用 uri|port|selector 作为分组 key。
 func podMetricGroupKey(s *v1alpha1.PodMetricSource) string {
 	return fmt.Sprintf("%s|%d|%s", s.Uri, s.Port, metav1.FormatLabelSelector(s.LabelSelector))
 }
 
 // collectPodMetricsGroup scrapes each ready pod in the target group exactly
 // once and extracts every metric required by specs from the same payload.
+// 中文: 返回每个 Pod 的指标集合、未就绪 Pod 集合, 以及是否存在失败/重启的 Pod。
 func (collector *MetricCollector) collectPodMetricsGroup(
 	ctx context.Context,
 	podLister listerv1.PodLister,
@@ -301,6 +314,7 @@ func (collector *MetricCollector) collectPodMetricsGroup(
 		if scrapeErr := collector.collectPodMetrics(ctx, pod, podSource, wanted, podValues, pastHistograms, currentHistograms); scrapeErr != nil {
 			// Keep the ready pod as an entry with no values so the algorithm counts
 			// its metrics as missing, instead of dropping it or treating it as zero load.
+			// 中文: 抓取失败的 Pod 保留空条目, 让推荐算法按"缺失"处理, 而不是当成零负载。
 			klog.Warningf("collect metrics from pod %s failed: %v", metricPodKey(pod), scrapeErr)
 			podValues = make(algorithm.Metrics)
 		}
@@ -311,6 +325,7 @@ func (collector *MetricCollector) collectPodMetricsGroup(
 
 // evaluatePodsReadiness counts pods that are not ready and reports whether any
 // pod has failed or restarted.
+// 中文: 有 Pod 失败/意外重启时整组放弃本轮采集(指标不可信)。
 func evaluatePodsReadiness(pods []*corev1.Pod) (unreadyPods sets.Set[string], failed bool) {
 	unreadyPods = sets.New[string]()
 	for _, pod := range pods {
@@ -326,12 +341,14 @@ func evaluatePodsReadiness(pods []*corev1.Pod) (unreadyPods sets.Set[string], fa
 
 // metricPodKey identifies a pod across metric groups. Metric collectors are
 // namespace-scoped, but include the namespace so the key remains unambiguous.
+// 中文: namespace/name 作为 Pod 唯一标识。
 func metricPodKey(pod *corev1.Pod) string {
 	return pod.Namespace + "/" + pod.Name
 }
 
 // groupPolicyKeysByScrapeName maps each scrape metric name to the policy keys
 // that consume it.
+// 中文: 同一抓取名可能被多个 policy 指标复用, 抓取一次后分发到各 key。
 func groupPolicyKeysByScrapeName(specs []podMetricSpec) map[string][]string {
 	wanted := make(map[string][]string, len(specs))
 	for _, s := range specs {
@@ -342,6 +359,7 @@ func groupPolicyKeysByScrapeName(specs []podMetricSpec) map[string][]string {
 
 // collectPodMetrics scrapes a single pod and accumulates its metric values into
 // values, refreshing the pod's histogram snapshots in currentHistograms.
+// 中文: 抓取并解析单个 Pod; 非有限值(NaN/Inf)直接丢弃, 直方图快照写入本轮缓存。
 func (collector *MetricCollector) collectPodMetrics(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -400,6 +418,7 @@ func (collector *MetricCollector) collectPodMetrics(
 
 // pastHistogramMapForPod returns the previous histogram snapshots for pod, but
 // only when the pod has not restarted since they were recorded.
+// 中文: Pod 重启(StartTime 变化)后旧快照作废, 返回空 map 避免用重置后的计数求增量。
 func pastHistogramMapForPod(pod *corev1.Pod, pastHistograms map[string]HistogramInfo) map[string]*histogram.Snapshot {
 	pastValue, ok := pastHistograms[pod.Name]
 	if ok && pod.Status.StartTime != nil && pastValue.PodStartTime != nil && pod.Status.StartTime.Equal(pastValue.PodStartTime) {
@@ -408,6 +427,7 @@ func pastHistogramMapForPod(pod *corev1.Pod, pastHistograms map[string]Histogram
 	return map[string]*histogram.Snapshot{}
 }
 
+// scrapePod 对 Pod 的指标端点发起带超时的 HTTP GET, 返回响应体文本。
 func (collector *MetricCollector) scrapePod(ctx context.Context, pod *corev1.Pod, podSource *v1alpha1.PodMetricSource) (string, error) {
 	url := collector.buildPodMetricURL(pod, podSource)
 	podCtx, cancel := context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
@@ -431,6 +451,7 @@ func (collector *MetricCollector) scrapePod(ctx context.Context, pod *corev1.Pod
 	return string(body), nil
 }
 
+// buildPodMetricURL 拼接 http://podIP:port/uri; uri 默认 /metrics, port 默认 8100。
 func (collector *MetricCollector) buildPodMetricURL(pod *corev1.Pod, podSource *v1alpha1.PodMetricSource) string {
 	uri := podSource.Uri
 	if uri == "" {
@@ -446,6 +467,7 @@ func (collector *MetricCollector) buildPodMetricURL(pod *corev1.Pod, podSource *
 
 // parsePrometheusFamilies decodes a Prometheus text exposition payload once and
 // returns the MetricFamily entries whose names are present in wanted.
+// 中文: 只保留需要的指标族, 避免解析无关指标。
 func parsePrometheusFamilies(body string, wanted map[string][]string) (map[string]*io_prometheus_client.MetricFamily, error) {
 	families := make(map[string]*io_prometheus_client.MetricFamily, len(wanted))
 	reader := strings.NewReader(body)
@@ -470,6 +492,9 @@ func parsePrometheusFamilies(body string, wanted map[string][]string) (map[strin
 // extractMetricFromFamily returns the scalar value (and histogram snapshot, when
 // applicable) for mf. Counter and gauge families may contain multiple labeled
 // samples, so their values are summed.
+//
+// 中文: COUNTER/GAUGE 有多条带标签样本时求和; HISTOGRAM 只取第一条序列,
+// 用增量桶计算 P95 值, 同时返回快照供下一轮求增量。
 func extractMetricFromFamily(mf *io_prometheus_client.MetricFamily, pastHistogram *histogram.Snapshot) (value float64, histSnapshot *histogram.Snapshot, found bool, err error) {
 	if len(mf.Metric) < 1 {
 		return 0, nil, false, nil
@@ -521,6 +546,8 @@ func extractMetricFromFamily(mf *io_prometheus_client.MetricFamily, pastHistogra
 	}
 }
 
+// fetchPrometheusMetric 执行 PromQL instant query 并返回单值;
+// 只接受标量或单元素向量, 非有限值视为错误。
 func (collector *MetricCollector) fetchPrometheusMetric(ctx context.Context, src *v1alpha1.PrometheusMetricSource) (float64, error) {
 	if src == nil {
 		return 0, fmt.Errorf("prometheus metric source is nil")
@@ -572,6 +599,7 @@ func (collector *MetricCollector) fetchPrometheusMetric(ctx context.Context, src
 	}
 }
 
+// getPrometheusAPI 按 serverURL 缓存 Prometheus API 客户端, 并配置连接/响应头超时。
 func (collector *MetricCollector) getPrometheusAPI(serverURL string, timeout time.Duration) (prometheusv1.API, error) {
 	collector.promClientsMu.Lock()
 	defer collector.promClientsMu.Unlock()

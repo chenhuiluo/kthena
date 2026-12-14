@@ -24,19 +24,38 @@ import (
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
+// =============================================================================
+// PD 跨 Role 比例约束 — 写回前的最后一道护栏
+// =============================================================================
+//
+// 【位置】在逐 role 的推荐/修正完成后执行, 只调整 role 间的相对数量, 不改变
+//   指标驱动的总体趋势。
+//
+// 【修复策略】扩优先(scale-up-biased): 比例越界时先抬高"不足"的一侧; 只有当抬高
+//   会突破该侧 max 上界时才退而降低另一侧。理由: 宁可多分配容量, 也不要削减已被
+//   指标证明需要的容量。
+//
+// 【scale-to-zero】两侧都为 0 时保持联动归零; 仅一侧为 0 时先把该侧播种为 1,
+//   再修复比例(单侧存活的 P/D 部署无法服务, 视为非法中间态)。
+// =============================================================================
+
 // ReplicaBounds defines the inclusive replica range for a scalable unit.
 type ReplicaBounds struct {
-	Min int32
-	Max int32
+	Min int32 // 下界(含)
+	Max int32 // 上界(含)
 }
 
 // EnforceRoleRatio projects replicas into the feasible region described by the
 // role ratio constraint. It follows the scale-up-biased repair from the P/D
 // disaggregated autoscaling proposal: raise the deficient role first, and only
 // reduce the other side if raising would exceed that role's max bound.
+//
+// 返回 (最终副本, 是否发生比例调整, 最终比值, 错误)。constraint 为 nil 时只做
+// 边界夹紧并按原值返回, adjusted=false。
 func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds, constraint *workload.RoleRatioConstraint) (map[string]int32, bool, string, error) {
 	// Work on a copy so callers can keep the metric/behavior-corrected input for
 	// status reporting and tests.
+	// 中文: 先拷贝并夹紧到各 role 边界; 原入参保持不变, 供 status 展示"调整前"的值。
 	finalReplicas := make(map[string]int32, len(replicas))
 	for role, value := range replicas {
 		if b, ok := bounds[role]; ok {
@@ -70,6 +89,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 	// When both sides are zero, preserve coupled scale-to-zero and skip the ratio
 	// calculation. When exactly one side is zero, seed that side to one before
 	// ratio repair; a P/D deployment with only one live role cannot serve traffic.
+	// 中文: 双侧归零 = 联动缩到 0, 直接返回; 单侧归零则先播种为 1(夹紧到该侧边界)。
 	if numerator == 0 && denominator == 0 {
 		return finalReplicas, false, "", nil
 	}
@@ -94,6 +114,8 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 	case ratio < minRatio:
 		// The numerator side is deficient. Raise it first so the final result
 		// preserves metric-requested capacity whenever the max bound allows it.
+		// 中文: 比值过低 -> 抬分子(ceil 保证满足下界); 抬到 max 仍不够时
+		// 饱和分子再压分母, 尽可能保留容量。
 		raisedNumerator := ceilInt32(minRatio * float64(denominator))
 		if raisedNumerator <= numeratorBounds.Max {
 			numerator = max(raisedNumerator, numeratorBounds.Min)
@@ -106,10 +128,12 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 		adjusted = true
 	case ratio > maxRatio:
 		if maxRatio <= 0 {
+			// 上界为 0: 分子必须归零(通常在 scale-to-zero 场景出现)。
 			numerator = 0
 		} else {
 			// The denominator side is deficient. Raise it first for the same
 			// scale-up-biased reason used in the minimum-ratio branch.
+			// 中文: 比值过高 -> 抬分母; 抬到 max 仍不够时饱和分母再压分子。
 			raisedDenominator := ceilInt32(float64(numerator) / maxRatio)
 			if raisedDenominator <= denominatorBounds.Max {
 				denominator = max(raisedDenominator, denominatorBounds.Min)
@@ -133,6 +157,7 @@ func EnforceRoleRatio(replicas map[string]int32, bounds map[string]ReplicaBounds
 }
 
 // ceilInt32 returns ceil(value) with int32 saturation.
+// 中文: 向上取整并饱和到 int32 范围; NaN 返回 0。
 func ceilInt32(value float64) int32 {
 	if math.IsNaN(value) {
 		return 0
@@ -148,6 +173,7 @@ func ceilInt32(value float64) int32 {
 }
 
 // floorInt32 returns floor(value) with int32 saturation.
+// 中文: 向下取整并饱和到 int32 范围; NaN 返回 0。
 func floorInt32(value float64) int32 {
 	if math.IsNaN(value) {
 		return 0

@@ -30,6 +30,20 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+// =============================================================================
+// AutoscalingPolicy 默认值 Webhook
+// =============================================================================
+//
+// 【职责】为未设置的 behavior 子字段补齐默认值, 使"带 webhook"与"仅靠 CRD
+//   kubebuilder default"两条创建路径得到一致的行为配置。
+//
+// 【分工】多数字段由 CRD 的 +kubebuilder:default 兜底; 但 stabilizationWindow
+//   没有 CRD 默认值, 由本 webhook 拥有(缩容默认 5m, 扩容默认 0s)。
+//
+// 【实现】以 JSON Patch 增量回填, 只 add 缺失部分, 不覆盖用户显式配置;
+//   先整体判断空值, 能一次补齐时就提前返回。
+// =============================================================================
+
 // AutoscalingPolicyMutator handles mutation of AutoscalingPolicy resources
 type AutoscalingPolicyMutator struct {
 }
@@ -40,6 +54,7 @@ func NewAutoscalingPolicyMutator() *AutoscalingPolicyMutator {
 }
 
 // Handle handles admission requests for AutoscalingPolicy resources
+// 中文: 解析请求 -> 生成 JSON Patch -> 以 Allowed=true 返回(仅做默认值, 不做拒绝)。
 func (m *AutoscalingPolicyMutator) Handle(w http.ResponseWriter, r *http.Request) {
 	// Parse the admission request
 	admissionReview, policy, err := parseAdmissionRequest[registryv1.AutoscalingPolicy](r)
@@ -81,6 +96,8 @@ func (m *AutoscalingPolicyMutator) Handle(w http.ResponseWriter, r *http.Request
 // Default values mirror the +kubebuilder:default markers on the
 // AutoscalingPolicy API types so that policies created with or without the
 // webhook end up with the same behavior.
+//
+// 中文: 与 API 类型上的 kubebuilder default 一一对应; 修改时两边必须同步。
 const (
 	defaultStablePolicyInstances = int32(1)
 	defaultStablePolicyPercent   = int32(100)
@@ -88,13 +105,18 @@ const (
 	defaultPanicPercent          = int32(1000)
 	defaultPanicThresholdPercent = int32(200)
 	// A zero PanicModeHold disables panic mode; it is disabled by default.
+	// 中文: 0 表示禁用恐慌模式(默认关闭)。
 	defaultPanicModeHold = time.Duration(0)
 
 	// Stabilization windows have no CRD default and are owned by the webhook.
+	// 中文: 缩容稳定窗口默认 5m(抑制抖动), 扩容窗口默认 0s(尽快响应)。
 	defaultScaleDownStabilizationWindow = 5 * time.Minute
 	defaultScaleUpStabilizationWindow   = time.Duration(0)
 )
 
+// createPolicyBatch 计算需要回填的 JSON Patch 列表:
+// 整个 behavior 为空时一次性补齐并返回; 否则逐段补齐 scaleDown/scaleUp 的
+// 空子结构或缺失的 stabilizationWindow。
 func createPolicyBatch(policy *registryv1.AutoscalingPolicy) []jsonpatch.Operation {
 	// Define default values
 	DefaultScaleDown := registryv1.AutoscalingPolicyStablePolicy{
@@ -154,12 +176,14 @@ func createPolicyBatch(policy *registryv1.AutoscalingPolicy) []jsonpatch.Operati
 	}
 
 	// Only set default scaleUp/panicPolicy if it doesn't exist
+	// 中文: panicPolicy 为空结构时整体补默认; 否则保留用户配置。
 	if policy.Spec.Behavior.ScaleUp.PanicPolicy == (registryv1.AutoscalingPolicyPanicPolicy{}) {
 		patch = append(patch, jsonpatch.NewOperation("add", "/spec/behavior/scaleUp/panicPolicy", DefaultScaleUpPanicPolicy))
 	}
 	return patch
 }
 
+// createPolicyPatchBytes 把 JSON Patch 操作序列化为 admission 响应体。
 func createPolicyPatchBytes(patch []jsonpatch.Operation) ([]byte, error) {
 	patchBytes, err := json.Marshal(patch)
 	if err != nil {

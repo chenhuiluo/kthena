@@ -27,6 +27,7 @@ import (
 )
 
 // parseAdmissionRequest parses the HTTP request and extracts the AdmissionReview and object.
+// 中文: 读取并校验 Content-Type, 反序列化 AdmissionReview, 再把其中对象解码为泛型 T。
 func parseAdmissionRequest[T any](r *http.Request) (*admissionv1.AdmissionReview, *T, error) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -61,6 +62,7 @@ func parseAdmissionRequest[T any](r *http.Request) (*admissionv1.AdmissionReview
 }
 
 // sendAdmissionResponse sends the AdmissionReview response back to the client.
+// 中文: 序列化 AdmissionReview 并写回; 任何编码/写出失败都返回错误给调用方。
 func sendAdmissionResponse(w http.ResponseWriter, admissionReview *admissionv1.AdmissionReview) error {
 	// Send the response
 	resp, err := json.Marshal(admissionReview)

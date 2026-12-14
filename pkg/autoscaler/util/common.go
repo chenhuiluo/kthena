@@ -22,24 +22,29 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// GetCurrentTimestamp 返回当前毫秒时间戳, 作为所有滑动窗口的默认时间源。
 func GetCurrentTimestamp() int64 {
 	return time.Now().UnixMilli()
 }
 
+// SecondToTimestamp 将秒数换算为毫秒时间戳(滑动窗口统一使用毫秒)。
 func SecondToTimestamp(sec int64) int64 {
 	return sec * 1000
 }
 
+// IsRequestSuccess 判断 HTTP 状态码是否为 2xx。
 func IsRequestSuccess(statusCode int) bool {
 	return statusCode >= 200 && statusCode < 300
 }
 
+// IsPodFailed 判断 Pod 是否已失败或正在删除; 任一情况都不应再作为指标来源。
 func IsPodFailed(pod *corev1.Pod) bool {
 	status := pod.Status
 	metaData := pod.ObjectMeta
 	return status.Phase == corev1.PodFailed || metaData.DeletionTimestamp != nil
 }
 
+// ExtractKeysToSet 把 map 的 key 提取为 set, 便于做集合差运算。
 func ExtractKeysToSet[K comparable, V any](m map[K]V) map[K]struct{} {
 	set := make(map[K]struct{})
 	for key := range m {

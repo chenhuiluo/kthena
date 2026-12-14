@@ -47,6 +47,23 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// =============================================================================
+// Autoscale 控制器 — AutoscalingPolicy 的周期 reconcile 循环
+// =============================================================================
+//
+// 【触发】固定 syncPeriodSeconds(默认 15s)轮询, 非事件驱动; informer 只用于本地
+//   缓存 List/Get, 避免每个周期直接打 API Server。
+//
+// 【缓存】三种 target 各有一个内存 map(scalerMap/optimizerMap/disaggregatedScalerMap),
+//   key = policy 命名空间/名/目标; 每轮先清理已删除 policy 的条目, 再逐 policy 分派。
+//   scaler 实例跨轮持有滑动窗口历史与恐慌状态, policy UID/Generation 变化时重建。
+//
+// 【分派】Heterogeneous→doOptimize, Homogeneous→doScale, Disaggregated→doDisaggregatedScale。
+//   只有 Disaggregated 路径会写回 AutoscalingPolicy.status(Ready/TargetFound condition
+//   与逐 role 状态), 前两者仅写回 ModelServing。
+// =============================================================================
+
+// AutoscaleController 持有 informer 缓存、API 客户端与按 policy 缓存的伸缩器。
 type AutoscaleController struct {
 	// Client for k8s. Use it to call K8S API
 	kubeClient kubernetes.Interface
@@ -58,12 +75,15 @@ type AutoscaleController struct {
 	modelServingInformer        cache.Controller
 	podsLister                  listerv1.PodLister
 	podsInformer                cache.Controller
-	scalerMap                   map[string]*autoscaler.Autoscaler
-	optimizerMap                map[string]*autoscaler.Optimizer
-	disaggregatedScalerMap      map[string]*autoscaler.DisaggregatedAutoscaler
-	syncPeriodSeconds           int
+	scalerMap                   map[string]*autoscaler.Autoscaler              // 同构伸缩器缓存
+	optimizerMap                map[string]*autoscaler.Optimizer               // 异构优化器缓存
+	disaggregatedScalerMap      map[string]*autoscaler.DisaggregatedAutoscaler // PD 伸缩器缓存
+	syncPeriodSeconds           int                                            // 轮询周期(秒)
 }
 
+// NewAutoscaleController 构建控制器: 注册 AutoscalingPolicy/ModelServing informer,
+// 并为 Pod informer 加上 GroupNameLabelKey 存在性选择器, 只缓存参与 PD 配对的 Pod,
+// 减小缓存体积。syncPeriodSeconds<=0 时回落到默认值。
 func NewAutoscaleController(kubeClient kubernetes.Interface, client clientset.Interface, syncPeriodSeconds int) *AutoscaleController {
 	if syncPeriodSeconds <= 0 {
 		syncPeriodSeconds = util.AutoscalingSyncPeriodSeconds
@@ -100,6 +120,8 @@ func NewAutoscaleController(kubeClient kubernetes.Interface, client clientset.In
 	return ac
 }
 
+// Run 启动 informer 并等待缓存同步, 之后按固定周期执行 Reconcile, 直到 ctx 取消。
+// 周期轮询而非事件驱动: 伸缩决策依赖指标窗口, 本身就是时间驱动的。
 func (ac *AutoscaleController) Run(ctx context.Context) {
 	defer utilruntime.HandleCrash()
 
@@ -124,6 +146,10 @@ func (ac *AutoscaleController) Run(ctx context.Context) {
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
+//
+// 中文说明: 每轮先枚举现存 policy 并构造三类 key 集合, 删除缓存中已消失的条目
+// (policy 被删/改 target), 再逐 policy 分派。单 policy 失败只记录日志并继续,
+// 避免一个坏 policy 阻塞全量。
 func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	klog.V(4).Info("start to reconcile")
 	ctx, cancel := context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
@@ -177,6 +203,8 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	}
 }
 
+// updateTargetReplicas 用 merge patch 写回 ModelServing.spec.replicas。
+// targetRef 未带命名空间时回落到 policy 命名空间; 值未变化时跳过写请求。
 func (ac *AutoscaleController) updateTargetReplicas(ctx context.Context, target *workload.Target, defaultNamespace string, replicas int32) error {
 	targetRef := target.TargetRef
 	namespaceScope := targetRef.Namespace
@@ -202,6 +230,8 @@ func (ac *AutoscaleController) updateTargetReplicas(ctx context.Context, target 
 	return err
 }
 
+// getTargetReplicas 读取目标 ModelServing 的当前副本数; spec.replicas 未设置时按
+// API 默认值 1 处理(向后兼容)。
 func (ac *AutoscaleController) getTargetReplicas(target *workload.Target, defaultNamespace string) (int32, error) {
 	targetRef := target.TargetRef
 	namespaceScope := targetRef.Namespace
@@ -223,6 +253,7 @@ func (ac *AutoscaleController) getTargetReplicas(target *workload.Target, defaul
 	return 1, nil
 }
 
+// schedule 按 target 类型分派到三条伸缩路径; 未配置 target 的 policy 只告警。
 func (ac *AutoscaleController) schedule(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	klog.V(2).Infof("start to process autoscaling policy %s", klog.KObj(autoscalePolicy))
 	if autoscalePolicy.Spec.HeterogeneousTarget != nil {
@@ -247,6 +278,8 @@ func (ac *AutoscaleController) schedule(ctx context.Context, autoscalePolicy *wo
 	return nil
 }
 
+// doOptimize 执行异构伸缩: 先汇总各参数组当前副本, 交给优化器求全局最优分配,
+// 再逐组写回 ModelServing.spec.replicas。
 func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	key := formatAutoscalerMapKey(autoscalePolicy.Namespace, autoscalePolicy.Name, nil)
 	optimizer, ok := ac.optimizerMap[key]
@@ -290,6 +323,8 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 	return nil
 }
 
+// doScale 执行同构伸缩: 取当前副本 → 两阶段计算 → 写回 spec.replicas。
+// Scale 返回 -1 表示本轮跳过(指标缺失/容忍带内), 不写回。
 func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	target := autoscalePolicy.Spec.HomogeneousTarget.Target
 	key := formatAutoscalerMapKey(autoscalePolicy.Namespace, autoscalePolicy.Name, &target.TargetRef)
@@ -327,6 +362,9 @@ func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *wor
 // doDisaggregatedScale runs one reconcile cycle for a DisaggregatedTarget: read
 // current role replicas, compute final role replicas, patch all changed roles in
 // one request, and publish AutoscalingPolicy status.
+//
+// 中文说明: 目标 ModelServing 或 role 解析失败时也要写 status(TargetFound=False),
+// 便于用户从 policy 上直接看到失败原因; 打补丁失败与成功都会刷新 status。
 func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	target := autoscalePolicy.Spec.DisaggregatedTarget
 	key := formatAutoscalerMapKey(autoscalePolicy.Namespace, autoscalePolicy.Name, &target.TargetRef)
@@ -382,6 +420,8 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 // carrying a second final-replica map in DisaggregatedScaleResult. Keeping a
 // single source of truth avoids divergence between the status payload and the
 // replica patch payload.
+//
+// 中文: 补丁输入与 status 共用同一份 FinalReplicas, 避免两处结果漂移。
 func finalReplicasByRole(roles []autoscaler.RoleScaleResult) map[string]int32 {
 	replicas := make(map[string]int32, len(roles))
 	for _, role := range roles {
@@ -404,6 +444,8 @@ func (ac *AutoscaleController) getDisaggregatedTargetModelServing(target *worklo
 	return ac.modelServingLister.ModelServings(namespaceScope).Get(targetRef.Name)
 }
 
+// checkModelServingTargetRef 校验 targetRef 只指向 ModelServing: kind 为空或
+// ModelServing 才放行; 若带 apiVersion, 其 group 也必须匹配。
 func checkModelServingTargetRef(targetRef corev1.ObjectReference) error {
 	if targetRef.Kind != "" && targetRef.Kind != workload.ModelServingKind.Kind {
 		return fmt.Errorf("target ref kind %s, name: %s not supported", targetRef.Kind, targetRef.Name)
@@ -423,6 +465,9 @@ func checkModelServingTargetRef(targetRef corev1.ObjectReference) error {
 
 // getCurrentRoleReplicas returns the current replica count for every role named
 // in the policy. A nil role.replicas uses the API default of 1.
+//
+// 中文: policy 里声明的每个 role 都必须在 ModelServing 中存在, 缺一即报错,
+// 避免把 role 名拼写错误静默当成 0 副本。
 func getCurrentRoleReplicas(modelServing *workload.ModelServing, roleParams map[string]workload.RoleScalingParam) (map[string]int32, error) {
 	if modelServing == nil {
 		return nil, fmt.Errorf("modelServing is nil")
@@ -449,6 +494,8 @@ func getCurrentRoleReplicas(modelServing *workload.ModelServing, roleParams map[
 
 // jsonPatchOperation is the minimal JSON Patch operation used to update only
 // role replica fields and avoid serializing resource/template fields.
+//
+// 中文: 只携带 op/path/value, 避免把整个 role 模板序列化进请求体。
 type jsonPatchOperation struct {
 	Op    string      `json:"op"`
 	Path  string      `json:"path"`
@@ -457,6 +504,8 @@ type jsonPatchOperation struct {
 
 // updateTargetRoleReplicas patches all changed role replicas atomically. It uses
 // JSON Patch array paths because ModelServing roles are stored as a list.
+//
+// 中文: 所有 role 的变更加在同一个 JSON Patch 请求里, 要么全部生效要么全不生效。
 func (ac *AutoscaleController) updateTargetRoleReplicas(ctx context.Context, target *workload.DisaggregatedTarget, defaultNamespace string, desiredReplicas map[string]int32) error {
 	modelServing, err := ac.getDisaggregatedTargetModelServing(target, defaultNamespace)
 	if err != nil {
@@ -478,6 +527,8 @@ func (ac *AutoscaleController) updateTargetRoleReplicas(ctx context.Context, tar
 		// Use add instead of replace because replicas is optional and may be absent;
 		// JSON Patch add works for both creating the field and updating an existing
 		// object member, while replace would fail when the field is omitted.
+		// 中文: 先用 test 校验数组下标处的 role 名, 防止缓存过期导致把副本写到别的 role 上;
+		// 用 add 而非 replace, 因为 replicas 是可选字段, 可能尚不存在。
 		patches = append(patches,
 			jsonPatchOperation{Op: "test", Path: fmt.Sprintf("/spec/template/roles/%d/name", roleIndex), Value: roleName},
 			jsonPatchOperation{Op: "add", Path: fmt.Sprintf("/spec/template/roles/%d/replicas", roleIndex), Value: desired},
@@ -495,6 +546,8 @@ func (ac *AutoscaleController) updateTargetRoleReplicas(ctx context.Context, tar
 	return err
 }
 
+// getRoleReplica 返回 role 在 spec.template.roles 中的下标与当前副本数;
+// 未找到时下标为 -1。replicas 未设置按 API 默认值 1 处理。
 func getRoleReplica(modelServing *workload.ModelServing, roleName string) (int, int32) {
 	for i, role := range modelServing.Spec.Template.Roles {
 		if role.Name != roleName {
@@ -512,6 +565,10 @@ func getRoleReplica(modelServing *workload.ModelServing, roleName string) (int, 
 // updateDisaggregatedPolicyStatus writes status for the last disaggregated
 // reconcile. Ready reports the overall reconcile result, while TargetFound only
 // reports whether the referenced ModelServing and configured roles were resolved.
+//
+// 中文说明: 两个 condition 语义不同——Ready 反映整体是否成功(包括写回失败),
+// TargetFound 只反映目标对象/role 是否解析成功。status 只在内容变化时提交,
+// 避免无意义的写请求触发 update 风暴。LastScaleTime 只在副本数真正变化时前进。
 func (ac *AutoscaleController) updateDisaggregatedPolicyStatus(ctx context.Context, policy *workload.AutoscalingPolicy, result *autoscaler.DisaggregatedScaleResult, reconcileErr error, targetFound bool) error {
 	policyCopy := &workload.AutoscalingPolicy{
 		TypeMeta:   policy.TypeMeta,
@@ -594,6 +651,8 @@ func (ac *AutoscaleController) updateDisaggregatedPolicyStatus(ctx context.Conte
 	return err
 }
 
+// formatAutoscalerMapKey 生成伸缩器缓存的 key: policy 命名空间/名/目标命名空间/目标 kind/目标名。
+// 无 targetRef 时只含 policy 命名空间/名(异构优化器使用); 缺省命名空间与 kind 会被归一化。
 func formatAutoscalerMapKey(policyNamespace, policyName string, targetRef *corev1.ObjectReference) string {
 	key := policyNamespace + "/" + policyName
 	if targetRef != nil {

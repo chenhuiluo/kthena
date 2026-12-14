@@ -30,6 +30,21 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// =============================================================================
+// AutoscalingPolicy 校验 Webhook
+// =============================================================================
+//
+// 【职责】在 admission 阶段拒绝非法 policy, 覆盖:
+//   - 三类 target 必须恰好一个(Homogeneous/Heterogeneous/Disaggregated);
+//   - targetRef 只允许指向 ModelServing 且必须有 name;
+//   - 指标目标值 > 0 且有限, 指标名唯一;
+//   - PD: 非固定 role 必须有指标与指标源, role 名非空, metricSources key 必须匹配指标名;
+//   - 比例约束: 两侧 role 不同且存在、min<=max、ratio 有限、可在 role 边界内达成;
+//   - behavior 时间窗(period/stabilizationWindow/panicModeHold)在 [0, 30m]。
+//
+// 【为什么不用 CEL】"恰好一个 target"等跨字段规则无法用 CRD CEL 简洁表达, 故由 webhook 强制。
+// =============================================================================
+
 // AutoscalingPolicyValidator handles validation of AutoscalingPolicy resources
 type AutoscalingPolicyValidator struct {
 }
@@ -40,6 +55,8 @@ func NewAutoscalingPolicyValidator() *AutoscalingPolicyValidator {
 }
 
 // Handle handles admission requests for AutoscalingPolicy resources
+// 中文: 解析 AdmissionReview, 执行校验并返回 AdmissionResponse; 校验失败时把
+// 所有错误拼成多行消息返回给 kubectl。
 func (v *AutoscalingPolicyValidator) Handle(w http.ResponseWriter, r *http.Request) {
 	klog.V(4).Info("Handling AutoscalingPolicy validation request")
 
@@ -83,6 +100,7 @@ func (v *AutoscalingPolicyValidator) Handle(w http.ResponseWriter, r *http.Reque
 }
 
 // validateAutoscalingPolicy validates the AutoscalingPolicy resource
+// 中文: 汇总各维度的校验错误; 有任一错误即拒绝, 全部通过才放行。
 func (v *AutoscalingPolicyValidator) validateAutoscalingPolicy(policy *registryv1.AutoscalingPolicy) (bool, string) {
 	var allErrs field.ErrorList
 
@@ -122,6 +140,9 @@ func (v *AutoscalingPolicyValidator) validateAutoscalingPolicy(policy *registryv
 //
 // Exactly one of homogeneousTarget, heterogeneousTarget, or disaggregatedTarget
 // must be set.
+//
+// 中文: 先统计 target 数量(必须恰好 1 个), 再按类型校验各自的 targetRef;
+// 异构 target 需要逐个参数组校验。
 func (v *AutoscalingPolicyValidator) validateTarget(policy *registryv1.AutoscalingPolicy) field.ErrorList {
 	var allErrs field.ErrorList
 	specPath := field.NewPath("spec")
@@ -166,6 +187,7 @@ func (v *AutoscalingPolicyValidator) validateTarget(policy *registryv1.Autoscali
 }
 
 // validateTargetRef ensures the target ref kind is ModelServing (or empty) and name is set.
+// 中文: kind 为空视为 ModelServing(默认); 其它 kind 与空 name 均拒绝。
 func validateTargetRef(targetRef *corev1.ObjectReference, path *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	if targetRef.Kind != "" && targetRef.Kind != registryv1.ModelServingKind.Kind {
@@ -186,6 +208,7 @@ func validateTargetRef(targetRef *corev1.ObjectReference, path *field.Path) fiel
 }
 
 // validateMetrics validates the metrics configuration
+// 中文: 目标值必须 > 0 且有限(NaN/Inf 会让推荐算法失去意义), 指标名不得重复。
 func (v *AutoscalingPolicyValidator) validateMetrics(policy *registryv1.AutoscalingPolicy) field.ErrorList {
 	var allErrs field.ErrorList
 	metricNames := make(map[string]struct{})
@@ -216,6 +239,8 @@ func (v *AutoscalingPolicyValidator) validateMetrics(policy *registryv1.Autoscal
 	return allErrs
 }
 
+// validateDisaggregatedTarget 校验 PD 分离 target: 逐 role 的指标/指标源一致性,
+// 以及比例约束的可达成性。
 func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registryv1.AutoscalingPolicy) field.ErrorList {
 	var allErrs field.ErrorList
 	target := policy.Spec.DisaggregatedTarget
@@ -235,6 +260,7 @@ func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registr
 		// Fixed roles are declared with equal min/max bounds. They are intentionally
 		// exempt from the metrics requirement because the autoscaler never computes a
 		// recommendation for them; it always returns the fixed replica count.
+		// 中文: 非固定 role 必须能解析出指标: role 级 metrics 优先, 否则回落到 spec.metrics。
 		if !fixedRole && len(roleParam.Metrics) == 0 && len(policy.Spec.Metrics) == 0 {
 			allErrs = append(allErrs, field.Required(rolePath.Child("metrics"), "metrics must be set on every non-fixed role when spec.metrics is empty"))
 		}
@@ -258,6 +284,7 @@ func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registr
 			effectiveMetricNames[metric.Name] = struct{}{}
 		}
 		if !fixedRole {
+			// 非固定 role 必须提供指标源, 且每个指标源 key 都能对应到一个生效指标名。
 			if len(roleParam.MetricSources) == 0 && len(effectiveMetricNames) > 0 {
 				allErrs = append(allErrs, field.Invalid(rolePath.Child("metricSources"), len(roleParam.MetricSources), "metricSources must be set on every non-fixed role when metrics are configured"))
 				continue
@@ -271,6 +298,8 @@ func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registr
 	}
 
 	if target.RatioConstraint != nil {
+		// 比例约束校验: 两侧 role 必须不同且都存在; min<=max 且有限;
+		// 还要保证在 role 的 min/max 边界内存在可行解, 否则策略永远无法满足。
 		constraint := target.RatioConstraint
 		ratioPath := disaggregatedPath.Child("ratioConstraint")
 		if constraint.NumeratorRole == constraint.DenominatorRole {
@@ -314,11 +343,14 @@ func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registr
 // isFixedRoleScalingParam mirrors the runtime fixed-role check in the webhook.
 // Keeping the definition here lets admission accept policies that intentionally
 // keep a role at a constant size without forcing dummy metrics or metric sources.
+//
+// 中文: 与运行时 isFixedRole 保持一致(min>0 且 min==max)。
 func isFixedRoleScalingParam(roleParam registryv1.RoleScalingParam) bool {
 	return roleParam.MaxReplicas > 0 && roleParam.MinReplicas == roleParam.MaxReplicas
 }
 
 // validateScaleDownBehavior validates the scale down behavior configuration
+// 中文: 缩容 period/stabilizationWindow 必须在 [0, 30m]; 过长的窗口会长期阻止缩容。
 func (v *AutoscalingPolicyValidator) validateScaleDownBehavior(policy *registryv1.AutoscalingPolicy) field.ErrorList {
 	var allErrs field.ErrorList
 	scaleDownPath := field.NewPath("spec").Child("behavior").Child("scaleDown")
@@ -347,6 +379,7 @@ func (v *AutoscalingPolicyValidator) validateScaleDownBehavior(policy *registryv
 }
 
 // validateScaleUpBehavior validates the scale up behavior configuration
+// 中文: 分别校验稳定策略与恐慌策略。
 func (v *AutoscalingPolicyValidator) validateScaleUpBehavior(policy *registryv1.AutoscalingPolicy) field.ErrorList {
 	var allErrs field.ErrorList
 	scaleUpPath := field.NewPath("spec").Child("behavior").Child("scaleUp")
@@ -361,6 +394,7 @@ func (v *AutoscalingPolicyValidator) validateScaleUpBehavior(policy *registryv1.
 }
 
 // validateStablePolicy validates the stable policy configuration for scale up
+// 中文: 扩容稳定策略的 period/stabilizationWindow 同样限制在 [0, 30m]。
 func (v *AutoscalingPolicyValidator) validateStablePolicy(policy *registryv1.AutoscalingPolicy, scaleUpPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	stablePolicyPath := scaleUpPath.Child("stablePolicy")
@@ -389,6 +423,7 @@ func (v *AutoscalingPolicyValidator) validateStablePolicy(policy *registryv1.Aut
 }
 
 // validatePanicPolicy validates the panic policy configuration for scale up
+// 中文: 恐慌 period/panicModeHold 必须在 [0, 30m]; 持有期 0 表示禁用恐慌模式。
 func (v *AutoscalingPolicyValidator) validatePanicPolicy(policy *registryv1.AutoscalingPolicy, scaleUpPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	panicPolicyPath := scaleUpPath.Child("panicPolicy")

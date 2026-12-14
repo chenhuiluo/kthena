@@ -32,12 +32,22 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// =============================================================================
+// Autoscaler 通用客户端工具 — 目标解析 / 指标 Pod 发现 / 写回
+// =============================================================================
+//
+// 「入口 Pod」: 只有带 entry 标签的 Pod 才代表一个 ServingGroup 对外服务,
+// 指标采集只针对 entry Pod, 避免 worker 重复计数。所有选择器都以
+// ModelServingNameLabelKey + EntryLabelKey 为基础, 再叠加用户自定义标签。
+// =============================================================================
+
 const (
-	ModelServingEntryPodLabel = "leader"
-	ModelServingRoleKind      = "Role"
-	Entry                     = "true"
+	ModelServingEntryPodLabel = "leader" // 入口 Pod 标签值
+	ModelServingRoleKind      = "Role"   // Role 级 targetRef 的 kind
+	Entry                     = "true"   // 入口 Pod 标签值
 )
 
+// GetModelServingTarget 从 lister 缓存读取目标 ModelServing。
 func GetModelServingTarget(lister workloadLister.ModelServingLister, namespace string, name string) (*workload.ModelServing, error) {
 	if instance, err := lister.ModelServings(namespace).Get(name); err != nil {
 		return nil, err
@@ -46,6 +56,7 @@ func GetModelServingTarget(lister workloadLister.ModelServingLister, namespace s
 	}
 }
 
+// GetMetricPods 按 target + 指标源选择器列出需要采集的 Pod。
 func GetMetricPods(lister listerv1.PodLister, namespace string, target *workload.Target, podSource *workload.PodMetricSource) ([]*corev1.Pod, error) {
 	selector, err := GetTargetLabels(target, podSource)
 	if err != nil {
@@ -61,6 +72,8 @@ func GetMetricPods(lister listerv1.PodLister, namespace string, target *workload
 	}
 }
 
+// UpdateModelServing 以"先 Get 补 ResourceVersion 再 Update"的方式整对象写回,
+// 降低并发写冲突; 写入受 AutoscaleCtxTimeoutSeconds 超时约束。
 func UpdateModelServing(ctx context.Context, client clientset.Interface, modelServing *workload.ModelServing) error {
 	modelServingCtx, cancel := context.WithTimeout(ctx, AutoscaleCtxTimeoutSeconds*time.Second)
 	defer cancel()
@@ -77,6 +90,8 @@ func UpdateModelServing(ctx context.Context, client clientset.Interface, modelSe
 	return nil
 }
 
+// GetRoleName 解析 "modelServing/role" 形式的 targetRef 名, 返回(模型名, role 名)。
+// 名称为空时返回空串且不报错。
 func GetRoleName(targetRef *corev1.ObjectReference) (string, string, error) {
 	if targetRef == nil || targetRef.Name == "" {
 		return "", "", nil
@@ -89,6 +104,8 @@ func GetRoleName(targetRef *corev1.ObjectReference) (string, string, error) {
 	return strs[0], strs[1], nil
 }
 
+// GetTargetLabels 构造 Pod 选择器: 以 ModelServingNameLabelKey + EntryLabelKey
+// 为基础, 叠加用户提供的 LabelSelector。kind 为空时默认 ModelServing, 其它 kind 报错。
 func GetTargetLabels(target *workload.Target, podSource *workload.PodMetricSource) (*labels.Selector, error) {
 	if target == nil || target.TargetRef.Name == "" {
 		return nil, nil
